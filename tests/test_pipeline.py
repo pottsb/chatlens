@@ -1,0 +1,183 @@
+"""Processor/Watcher with fake OCR and translator, plus a real-OCR integration test."""
+
+import numpy as np
+import pytest
+
+from chatlens.config import Region
+from chatlens.ocr import OcrLine
+from chatlens.pipeline import Processor, ProcessorConfig, Watcher, changed, frame_signature
+from chatlens.translate import Translation, TranslationError
+from tests.conftest import render_chat
+
+
+class FakeOcr:
+    def __init__(self, lines):
+        self.lines = lines
+
+    def recognize(self, _img):
+        return [OcrLine(t, 0.99, (0, 0, 10, 10)) for t in self.lines]
+
+
+class FakeTranslator:
+    name = "fake"
+
+    def __init__(self, table):
+        self.table = table
+        self.calls = []
+
+    def translate(self, text, target):
+        self.calls.append(text)
+        if text not in self.table:
+            raise TranslationError("fake: unknown")
+        return self.table[text]
+
+
+def make_processor(lines, table, **cfg):
+    tr = FakeTranslator(table)
+    ocr = FakeOcr(lines)
+    p = Processor(lambda: tr, ProcessorConfig(**cfg), ocr_factory=lambda _c: ocr)
+    got = []
+    errors = []
+    p.entries.connect(got.extend)
+    p.error.connect(errors.append)
+    return p, tr, ocr, got, errors
+
+
+def test_processor_translates_only_foreign_and_dedupes(qapp):
+    lines = ["[Team] Vlad: привет всем", "Mike: gg wp everyone", "Juan: necesito ayuda por favor", "Bob: thank you"]
+    table = {
+        "привет всем": Translation("hello everyone", "ru"),
+        "necesito ayuda por favor": Translation("I need help please", "es"),
+    }
+    p, tr, ocr, got, errors = make_processor(lines, table)
+    frame = np.zeros((40, 40, 3), np.uint8)
+    p.process(frame)
+    assert [(e.prefix, e.translated, e.source_lang) for e in got] == [
+        ("[Team] Vlad:", "hello everyone", "ru"),
+        ("Juan:", "I need help please", "es"),
+    ]
+    assert sorted(tr.calls) == sorted(table)  # english lines never sent
+    # same frame again: nothing new, no new requests
+    p.process(frame)
+    assert len(got) == 2 and len(tr.calls) == 2
+    # a new line scrolls in
+    ocr.lines = lines[1:] + ["Kim: 같이 하실래요?"]
+    table["같이 하실래요?"] = Translation("Shall we play together?", "ko")
+    p.process(frame)
+    assert got[-1].translated == "Shall we play together?" and len(got) == 3
+    assert not errors
+    p.shutdown()
+
+
+def test_unsure_line_detected_as_english_is_dropped(qapp):
+    lines = ["Sam: brb grabbing coffee mates"]
+    table = {"brb grabbing coffee mates": Translation("brb grabbing coffee mates", "en")}
+    p, tr, _, got, _ = make_processor(lines, table)
+    p.process(np.zeros((8, 8, 3), np.uint8))
+    assert tr.calls == ["brb grabbing coffee mates"]
+    assert got == []
+    p.shutdown()
+
+
+def test_show_english_lists_untranslated_lines(qapp):
+    p, tr, _, got, _ = make_processor(["Mike: gg wp everyone"], {}, show_english=True)
+    p.process(np.zeros((8, 8, 3), np.uint8))
+    assert len(got) == 1 and got[0].translated == "" and not got[0].needs_translation
+    assert tr.calls == []
+    p.shutdown()
+
+
+def test_translation_error_is_reported_with_original(qapp):
+    p, _, _, got, errors = make_processor(["Vlad: что-то непонятное"], {})
+    p.process(np.zeros((8, 8, 3), np.uint8))
+    assert got[0].error and got[0].original == "что-то непонятное"
+    assert errors
+    p.shutdown()
+
+
+def test_no_speaker_split(qapp):
+    lines = ["Vlad: привет"]
+    p, tr, _, got, _ = make_processor(lines, {"Vlad: привет": Translation("Vlad: hi", "ru")}, split_speaker=False)
+    p.process(np.zeros((8, 8, 3), np.uint8))
+    assert got[0].prefix == "" and got[0].translated == "Vlad: hi"
+    p.shutdown()
+
+
+def test_processor_survives_ocr_crash(qapp):
+    class Boom:
+        def recognize(self, _):
+            raise RuntimeError("kaboom")
+
+    p = Processor(lambda: FakeTranslator({}), ProcessorConfig(), ocr_factory=lambda _c: Boom())
+    errors, done = [], []
+    p.error.connect(errors.append)
+    p.finished.connect(lambda: done.append(1))
+    p.process(np.zeros((8, 8, 3), np.uint8))
+    assert errors and "kaboom" in errors[0] and done == [1]
+
+
+def test_change_detection():
+    a = np.zeros((200, 300, 3), np.uint8)
+    b = a.copy()
+    assert changed(None, frame_signature(a))
+    assert not changed(frame_signature(a), frame_signature(b))
+    b[100:120, 10:200] = 255  # a new line of "text"
+    assert changed(frame_signature(a), frame_signature(b))
+    c = a.copy()
+    c[0, 0] = 255  # a single-pixel flicker
+    assert not changed(frame_signature(a), frame_signature(c))
+
+
+def test_watcher_skips_unchanged_frames(qapp):
+    from chatlens.capture import ImageBackend
+
+    img = np.zeros((100, 200, 3), np.uint8)
+    backend = ImageBackend(img)
+    w = Watcher(backend, 200)
+    sent = []
+    w.requestProcess.connect(sent.append)
+    w.start(Region("image", "image", 0, 0, 200, 100))
+    w._tick()
+    w._tick()  # busy: dropped
+    w.processing_done()
+    w._tick()  # unchanged: skipped
+    assert len(sent) == 1
+    img[40:60, 20:180] = 200
+    w._tick()
+    assert len(sent) == 2
+    w.stop()
+
+
+@pytest.mark.ocr
+def test_real_ocr_reads_mixed_scripts(cjk_font_path):
+    from chatlens.ocr import OcrEngine
+
+    lines = [
+        "[Team] Vlad: привет, кто идёт на базу?",
+        "[All] 小明: 我们需要更多的治疗",
+        "[Party] Kim: 같이 하실래요?",
+        "Juan: necesito ayuda por favor",
+    ]
+    img = render_chat(lines, cjk_font_path)
+    eng = OcrEngine(extra_scripts=("cyrillic", "korean"))
+    got = [ln.text for ln in eng.recognize(img)]
+    joined = "\n".join(got)
+    assert len(got) == 4, got
+    assert "привет" in joined
+    assert "治疗" in joined
+    assert "하실래요" in joined
+    assert "necesito ayuda" in joined
+    # boxes are top-to-bottom
+    ys = [ln.box[1] for ln in eng.recognize(img)]
+    assert ys == sorted(ys)
+
+
+@pytest.mark.ocr
+def test_real_ocr_small_font_upscaling(cjk_font_path):
+    from chatlens.ocr import OcrEngine
+
+    img = render_chat(["Vlad: привет, как дела?", "Mike: gg wp"], cjk_font_path, size=11, width=260, line_h=16)
+    eng = OcrEngine(extra_scripts=("cyrillic",))
+    got = " ".join(ln.text for ln in eng.recognize(img))
+    assert eng._scale and eng._scale > 1.0
+    assert "привет" in got.lower()

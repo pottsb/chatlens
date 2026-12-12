@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ChatLens
+Comment=Translate game chat from a screen region
+Exec=chatlens
+Icon=accessories-dictionary
+Terminal=false
+Categories=Utility;Game;
