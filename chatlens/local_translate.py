@@ -28,7 +28,7 @@ import requests
 from chatlens import __version__
 from chatlens.slang import common_word_language, restore_accents, tied_languages
 from chatlens.textutil import Script, char_script
-from chatlens.translate import Translation, TranslationError, Translator, same_language
+from chatlens.translate import ModelPending, Translation, TranslationError, Translator, same_language
 
 log = logging.getLogger(__name__)
 
@@ -364,6 +364,12 @@ class ModelStore:
         except requests.RequestException as exc:
             raise TranslationError(f"offline: downloading the {label} model failed: {exc}") from exc
 
+    def backoff_remaining(self, pkg: Package) -> float:
+        """Seconds until a failed download of `pkg` may be retried (0 when it may now)."""
+        with self._lock:
+            until, _delay = self._failures.get(pkg.key, (0.0, 0.0))
+        return max(0.0, until - time.monotonic())
+
     def _install_with_backoff(self, pkg: Package, status: Optional[StatusFn],
                               cancelled: Optional[CancelFn]) -> Path:
         """install(), but after a failed download refuse to retry that package for a while,
@@ -536,6 +542,12 @@ class LocalTranslator(Translator):
         self.status_callback: Optional[StatusFn] = None
         # Set by CachedTranslator.set_cancel_event(); stops a model download in progress.
         self.cancel_event: Optional[threading.Event] = None
+        # When set, missing models download in a background thread: translate() raises
+        # ModelPending at once and this is called as (package key, error or "") when the
+        # download ends. Without it, translate() blocks until the model is installed.
+        self.model_ready_callback: Optional[Callable[[str, str], None]] = None
+        self._downloads: dict[str, threading.Thread] = {}
+        self._dl_lock = threading.Lock()
         self._detector: Optional[LanguageDetector] = None
         self._det_lock = threading.Lock()
 
@@ -562,7 +574,52 @@ class LocalTranslator(Translator):
             return Translation(text, src)
         ev = self.cancel_event
         cancelled = lambda: ev is not None and ev.is_set()  # noqa: E731
+        route = self.store.index.route(src, tgt)
+        if self.model_ready_callback is not None:
+            self._start_missing_downloads(route, src, cancelled)
         out = restore_accents(text, src)  # chat is typed without accents; the models need them
-        for pkg in self.store.index.route(src, tgt):
+        for pkg in route:
             out = self.store.model(pkg, self._status, cancelled=cancelled).translate(out)
         return Translation(out, src)
+
+    def _start_missing_downloads(self, route: list[Package], src: str, cancelled: CancelFn) -> None:
+        """Download the route's missing models in the background and raise ModelPending, so the
+        caller can keep translating other lines and come back to this one when they're ready."""
+        missing = [pkg for pkg in route if not self.store.is_installed(pkg)]
+        if not missing:
+            return
+        for pkg in missing:
+            wait = self.store.backoff_remaining(pkg)
+            if wait > 0:
+                raise TranslationError(f"offline: downloading the {pkg.from_name} → {pkg.to_name} model failed "
+                                       f"recently; retrying in {int(wait) + 1} s")
+        callback = self.model_ready_callback
+        with self._dl_lock:
+            for pkg in missing:
+                running = self._downloads.get(pkg.key)
+                if running is not None and running.is_alive():
+                    continue
+                t = threading.Thread(target=self._download_worker, args=(pkg, cancelled, callback),
+                                     name=f"model-{pkg.key}", daemon=True)
+                self._downloads[pkg.key] = t
+                t.start()
+        name = missing[0].from_name if missing[0].from_code != "en" else missing[0].to_name
+        raise ModelPending(tuple(pkg.key for pkg in missing), src, name)
+
+    def _download_worker(self, pkg: Package, cancelled: CancelFn, callback: Callable[[str, str], None]) -> None:
+        error = ""
+        try:
+            self.store._install_with_backoff(pkg, self._status, cancelled)
+        except TranslationError as exc:
+            error = str(exc)
+        except Exception as exc:  # never lose the pending lines silently
+            log.exception("Model download failed")
+            error = f"offline: downloading the {pkg.from_name} → {pkg.to_name} model failed: {exc}"
+        finally:
+            with self._dl_lock:
+                if self._downloads.get(pkg.key) is threading.current_thread():
+                    del self._downloads[pkg.key]
+        try:
+            callback(pkg.key, error)
+        except Exception:  # pragma: no cover - e.g. the receiver was deleted at quit
+            log.debug("model_ready_callback failed", exc_info=True)

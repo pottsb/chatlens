@@ -85,9 +85,10 @@ models (based on OPUS-MT). Models are stored in `~/.local/share/chatlens/models`
 `%LOCALAPPDATA%\ChatLens\models` on Windows. Once downloaded, a line translates in about
 20–100 ms.
 
-- A language you haven't downloaded is fetched the first time it appears in chat. Translation
-  pauses until that download finishes, so download your common languages up front with
-  **Download languages for offline use…**.
+- A language you haven't downloaded is fetched in the background the first time it appears in
+  chat. Lines in that language appear right away as "waiting for the model" and are translated
+  in place once the download finishes; other languages keep translating meanwhile. To avoid the
+  wait, download your common languages up front with **Download languages for offline use…**.
 - Lines already in your language are skipped. Short text that isn't clearly foreign, such as
   menu labels or one-word slang, is left alone instead of guessed at. Very short phrases like
   "hola" may therefore not be translated.

@@ -457,3 +457,19 @@ def test_translation_window_shortcuts_and_copy(qapp):
     assert QGuiApplication.clipboard().text() == "Vlad: hello (привет)"
     assert TranslationWindow.entry_text(ChatEntry("gg wp")) == "gg wp"
     assert not hasattr(TranslationWindow, "closed")
+
+
+def test_translation_window_updates_waiting_line_in_place(qapp):
+    from dataclasses import replace
+
+    tw = TranslationWindow()
+    waiting = ChatEntry("привет", prefix="Vlad:", source_lang="ru", pending="Waiting for the Russian model to download")
+    tw.add_entries([ChatEntry("a", "b"), waiting, ChatEntry("c", "d")])
+    assert "Russian model" in tw.view.toPlainText()
+    tw.update_entries([replace(waiting, pending="", translated="hello")])
+    assert [e.translated for e in tw.entries()] == ["b", "hello", "d"]
+    text = tw.view.toPlainText()
+    assert "hello" in text and "Russian model" not in text
+    tw.clear()
+    tw.update_entries([replace(waiting, translated="late")])  # cleared meanwhile: ignored
+    assert tw.entries() == []

@@ -166,6 +166,27 @@ class TranslationWindow(QWidget):
             self.new_btn.show()
             self.new_btn.raise_()
 
+    def update_entries(self, entries: Iterable[ChatEntry]) -> None:
+        """Replace earlier lines (matched by uid), e.g. ones translated after a model download."""
+        new = {e.uid: e for e in entries}
+        if not new:
+            return
+        items = list(self._entries)
+        changed = False
+        for i, e in enumerate(items):
+            if e.uid in new:
+                items[i] = new[e.uid]
+                changed = True
+        if not changed:
+            return  # scrolled out or cleared meanwhile
+        self._entries.clear()
+        self._entries.extend(items)
+        sb = self.view.verticalScrollBar()
+        at_bottom, old_value = self._at_bottom(), sb.value()
+        self._render_all()
+        if not at_bottom:
+            sb.setValue(min(old_value, sb.maximum()))
+
     def scroll_to_bottom(self) -> None:
         sb = self.view.verticalScrollBar()
         sb.setValue(sb.maximum())
@@ -306,6 +327,10 @@ class TranslationWindow(QWidget):
         if e.error:
             parts.append(f'<span style="color:#e8e8e8;">{html.escape(e.original)}</span>'
                          f'<br/><span style="color:#f87171;font-size:{small}pt;">⚠ {html.escape(e.error)}</span>')
+        elif e.pending:
+            parts.append(f'<span style="color:#e8e8e8;">{html.escape(e.original)}</span>'
+                         f'<br/><span style="color:#93c5fd;font-size:{small}pt;">⏳ {html.escape(e.pending)}; '
+                         f'it will be translated then</span>')
         elif e.translated:
             parts.append(f'<span style="color:#f5f5f5;">{html.escape(e.translated)}</span>')
             if self.show_original:

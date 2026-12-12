@@ -100,6 +100,7 @@ class ChatLensApp(QObject):
         self.watcher.requestProcess.connect(self.processor.process)
         self.processor.finished.connect(self.watcher.processing_done)
         self.processor.entries.connect(self._on_entries)
+        self.processor.entriesUpdated.connect(self.tw.update_entries)
         self.processor.status.connect(self._on_processor_status)
         self.processor.error.connect(self._on_error)
         self.watcher.status.connect(self._set_status)

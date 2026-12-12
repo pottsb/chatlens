@@ -308,3 +308,75 @@ def test_chat_lines_only_and_ignore_list(qapp):
     assert [e.translated for e in got] == ["hi"]
     assert tr.calls == ["привет"]  # menu words and the ignored greeting never reach the translator
     p.shutdown()
+
+
+class PendingTranslator(FakeTranslator):
+    """Russian needs a model that isn't downloaded yet until `ready` is set."""
+
+    def __init__(self, table):
+        super().__init__(table)
+        self.ready = False
+        self.callback = None
+
+    def set_model_ready_callback(self, fn):
+        self.callback = fn
+
+    def translate(self, text, target):
+        from chatlens.translate import ModelPending
+
+        if not self.ready and self.table.get(text, Translation("", "")).source_lang == "ru":
+            self.calls.append(text)
+            raise ModelPending(("ru_en",), "ru", "Russian")
+        return super().translate(text, target)
+
+
+def _make_pending_processor(lines, table):
+    tr = PendingTranslator(table)
+    p = Processor(lambda: tr, ProcessorConfig(), ocr_factory=lambda _c: FakeOcr(lines))
+    got, updated, errors = [], [], []
+    p.entries.connect(got.extend)
+    p.entriesUpdated.connect(updated.extend)
+    p.error.connect(errors.append)
+    return p, tr, got, updated, errors
+
+
+def test_line_waiting_for_model_download_is_translated_afterwards(qapp):
+    lines = ["Vlad: привет всем", "Juan: necesito ayuda por favor"]
+    table = {"привет всем": Translation("hello everyone", "ru"),
+             "necesito ayuda por favor": Translation("I need help please", "es")}
+    p, tr, got, updated, errors = _make_pending_processor(lines, table)
+    p.process(np.zeros((40, 40, 3), np.uint8))
+    # shown right away, the other language isn't held up
+    assert [(e.original, e.translated, e.pending != "") for e in got] == [
+        ("привет всем", "", True), ("necesito ayuda por favor", "I need help please", False)]
+    assert got[0].source_lang == "ru" and not got[0].error and not errors
+    # seeing the line again doesn't queue it twice
+    p.process(np.zeros((40, 40, 3), np.uint8))
+    assert tr.calls.count("привет всем") == 1
+    tr.ready = True
+    tr.callback("ru_en", "")  # what the download thread does
+    qapp.processEvents()
+    assert [(e.uid, e.translated, e.pending) for e in updated] == [(got[0].uid, "hello everyone", "")]
+    assert got[0].pending  # the GUI's copy was not mutated from the worker
+    # a second notice for the same model has nothing left to do
+    tr.callback("ru_en", "")
+    qapp.processEvents()
+    assert len(updated) == 1
+
+
+def test_failed_model_download_marks_waiting_lines(qapp):
+    p, tr, got, updated, errors = _make_pending_processor(["Vlad: привет"], {"привет": Translation("hi", "ru")})
+    p.process(np.zeros((40, 40, 3), np.uint8))
+    tr.callback("ru_en", "offline: downloading failed: down")
+    qapp.processEvents()
+    assert [(e.uid, e.error, e.pending) for e in updated] == [(got[0].uid, "offline: downloading failed: down", "")]
+    assert errors == ["offline: downloading failed: down"]
+
+
+def test_waiting_lines_ignored_after_cancel(qapp):
+    p, tr, got, updated, errors = _make_pending_processor(["Vlad: привет"], {"привет": Translation("hi", "ru")})
+    p.process(np.zeros((40, 40, 3), np.uint8))
+    p.cancel_event.set()
+    tr.callback("ru_en", "offline: download cancelled")
+    qapp.processEvents()
+    assert updated == [] and errors == []

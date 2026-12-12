@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 import numpy as np
@@ -18,11 +19,14 @@ from chatlens.config import Region
 from chatlens.textutil import Verdict, classify, letter_count, normalize, split_speaker
 from chatlens.slang import gloss
 from chatlens.tracker import LineTracker
-from chatlens.translate import Translation, TranslationError, same_language
+from chatlens.translate import ModelPending, Translation, TranslationError, same_language
 
 log = logging.getLogger(__name__)
 
 MAX_TRANSLATE_ATTEMPTS = 3  # a line whose translation fails is retried on later frames this many times in total
+MAX_PENDING = 300  # lines kept waiting for a model download; older ones are given up on
+
+_entry_ids = itertools.count(1)
 
 
 class _Cancelled(Exception):
@@ -37,7 +41,17 @@ class ChatEntry:
     source_lang: str = ""
     needs_translation: bool = True
     error: str = ""
+    pending: str = ""  # set while the line waits for a model download; it's translated afterwards
     timestamp: float = field(default_factory=time.time)
+    uid: int = field(default_factory=lambda: next(_entry_ids))  # identifies the line in entriesUpdated
+
+
+@dataclass
+class _Pending:
+    """A line saved while its model downloads."""
+    entry: ChatEntry
+    target: str
+    keys: frozenset[str]
 
 
 @dataclass
@@ -68,9 +82,12 @@ class Processor(QObject):
     """Lives in a worker thread. OCR → dedupe → classify → translate → entries."""
 
     entries = Signal(list)  # list[ChatEntry]
+    entriesUpdated = Signal(list)  # list[ChatEntry]: new versions (same uid) of lines emitted earlier
     status = Signal(str)
     error = Signal(str)
     finished = Signal()
+    # Emitted from a download thread as (model key, error or ""); delivered in the worker thread.
+    _modelReady = Signal(str, str)
 
     def __init__(
         self,
@@ -87,8 +104,10 @@ class Processor(QObject):
         self.tracker = LineTracker()
         self._failures: dict[str, int] = {}  # normalize()d line -> failed translation attempts
         self._pool: Optional[ThreadPoolExecutor] = None
+        self._pending: list[_Pending] = []
         # Set from the GUI thread (thread-safe) when quitting: stops waits and aborts downloads.
         self.cancel_event = threading.Event()
+        self._modelReady.connect(self._on_model_ready)
 
     @staticmethod
     def _default_ocr(cfg: ProcessorConfig):
@@ -116,6 +135,9 @@ class Processor(QObject):
     def reset_translator(self) -> None:
         self._translator = None
         self._failures.clear()
+        if self._pending:  # the new service may not need the download they're waiting for
+            due, self._pending = self._pending, []
+            self._guarded(lambda: self._retry(due))
 
     @Slot()
     def reset_region(self) -> None:
@@ -135,20 +157,40 @@ class Processor(QObject):
     @Slot(object)
     def process(self, frame: np.ndarray) -> None:
         try:
+            self._guarded(lambda: self._process(frame), self.entries)
+        finally:
+            self.finished.emit()
+
+    @Slot(str, str)
+    def _on_model_ready(self, key: str, error: str) -> None:
+        """A model download ended: translate (or fail) the lines that were waiting for it."""
+        if self.cancel_event.is_set():
+            return
+        due = [p for p in self._pending if key in p.keys]
+        if not due:
+            return
+        self._pending = [p for p in self._pending if key not in p.keys]
+        if error:
+            self.error.emit(error)
+            self.entriesUpdated.emit([replace(p.entry, pending="", error=error) for p in due])
+            return
+        self._guarded(lambda: self._retry(due))
+
+    def _guarded(self, work: Callable[[], list], signal=None) -> None:
+        """Run work() and emit its entries (default: as updates); never let the worker die."""
+        try:
             if self.cancel_event.is_set():
                 return
-            out = self._process(frame)
+            out = work()
             if out:
-                self.entries.emit(out)
+                (signal or self.entriesUpdated).emit(out)
         except _Cancelled:
             log.debug("processing cancelled")
-        except Exception as exc:  # never let the worker die
+        except Exception as exc:
             if self.cancel_event.is_set():
                 return
             log.exception("processing failed")
             self.error.emit(f"Processing failed: {exc}")
-        finally:
-            self.finished.emit()
 
     # ---- internals -----------------------------------------------------
     def _ensure_ready(self) -> None:
@@ -164,6 +206,8 @@ class Processor(QObject):
                 self._translator.set_cancel_event(self.cancel_event)
             if hasattr(self._translator, "set_status_callback"):
                 self._translator.set_status_callback(self.status.emit)
+            if hasattr(self._translator, "set_model_ready_callback"):
+                self._translator.set_model_ready_callback(self._modelReady.emit)
             if self._pool is not None:  # service changed: its parallelism may differ
                 self._pool.shutdown(wait=False)
                 self._pool = None
@@ -222,6 +266,11 @@ class Processor(QObject):
                     tr = self._result(fut)
                 except _Cancelled:
                     raise
+                except ModelPending as exc:
+                    self._failures.pop(normalize(text), None)
+                    entry.source_lang = exc.source_lang
+                    entry.pending = str(exc)
+                    self._wait_for(entry, cfg.target_lang, exc.keys)
                 except Exception as exc:
                     if not isinstance(exc, TranslationError):
                         log.exception("translation failed")
@@ -242,6 +291,47 @@ class Processor(QObject):
                 out.append(entry)
         for message in errors:  # once per batch, not once per line
             self.error.emit(message)
+        return out
+
+    def _wait_for(self, entry: ChatEntry, target: str, keys) -> None:
+        """Save a line until its model is downloaded (see _on_model_ready)."""
+        self._pending.append(_Pending(entry, target, frozenset(keys)))
+        if len(self._pending) > MAX_PENDING:
+            dropped, self._pending = self._pending[:-MAX_PENDING], self._pending[-MAX_PENDING:]
+            self.entriesUpdated.emit([replace(p.entry, pending="", error="Gave up waiting for the model download")
+                                      for p in dropped])
+
+    def _retry(self, due: list[_Pending]) -> list[ChatEntry]:
+        """Translate saved lines again; returns their updated entries."""
+        try:
+            self._ensure_ready()
+        except TranslationError as exc:
+            return [replace(p.entry, pending="", error=str(exc)) for p in due]
+        futures = [self._pool.submit(self._translator.translate, p.entry.original, p.target) for p in due]
+        out: list[ChatEntry] = []
+        for p, fut in zip(due, futures):
+            try:
+                tr = self._result(fut)
+            except _Cancelled:
+                raise
+            except ModelPending as exc:  # e.g. the second model of a pivot route is still on its way
+                entry = replace(p.entry, pending=str(exc), source_lang=exc.source_lang)
+                self._wait_for(entry, p.target, exc.keys)
+                if entry.pending != p.entry.pending:
+                    out.append(entry)
+                continue
+            except Exception as exc:
+                if not isinstance(exc, TranslationError):
+                    log.exception("translation failed")
+                message = str(exc) if isinstance(exc, TranslationError) else f"Translation failed: {exc}"
+                out.append(replace(p.entry, pending="", error=message))
+                continue
+            entry = replace(p.entry, pending="", source_lang=tr.source_lang)
+            if same_language(tr.source_lang, p.target) or normalize(tr.text) == normalize(entry.original):
+                entry.needs_translation = False
+            else:
+                entry.translated = tr.text
+            out.append(entry)
         return out
 
     def _result(self, fut: Future):

@@ -44,6 +44,17 @@ class TranslationError(Exception):
     pass
 
 
+class ModelPending(TranslationError):
+    """The line needs a model that is downloading in the background; translate it again once
+    `model_ready_callback` reports every key in `keys` as done."""
+
+    def __init__(self, keys: tuple[str, ...], source_lang: str, label: str) -> None:
+        super().__init__(f"Waiting for the {label} model to download")
+        self.keys = keys
+        self.source_lang = source_lang
+        self.label = label
+
+
 @dataclass(frozen=True)
 class Translation:
     text: str
@@ -242,6 +253,11 @@ class CachedTranslator:
         """Let translators with long-running work (model downloads) notice a cancel request."""
         if hasattr(self.inner, "cancel_event"):
             self.inner.cancel_event = event
+
+    def set_model_ready_callback(self, fn) -> None:
+        """Let translators that fetch models in the background say when one is ready."""
+        if hasattr(self.inner, "model_ready_callback"):
+            self.inner.model_ready_callback = fn
 
     def translate(self, text: str, target: str) -> Translation:
         key = (text, target)

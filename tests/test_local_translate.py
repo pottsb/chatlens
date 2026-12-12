@@ -461,3 +461,52 @@ def test_cancel_event_stops_real_download(tmp_path):
     with pytest.raises(TranslationError, match="download cancelled"):
         tr.translate("привет", "en")
     assert not store.is_installed(store.index.route("ru", "en")[0])
+
+
+def test_missing_model_downloads_in_background_when_callback_set(tmp_path):
+    import threading
+
+    from chatlens.translate import ModelPending
+
+    store = _store_serving(tmp_path, _zip_bytes(GOOD_ZIP))
+    store.index, _ = make_index(tmp_path / "idx")
+    pkg = store.index.route("ru", "en")[0]
+    tr = lt.LocalTranslator(store)
+    tr._detector = _FakeDetector("ru")
+    done = threading.Event()
+    calls = []
+    tr.model_ready_callback = lambda key, err: (calls.append((key, err)), done.set())
+    loaded = []
+    store.model = lambda p, status=None, cancelled=None: (loaded.append(p.key), _FakeModel(lambda t: "hi"))[1]
+    with pytest.raises(ModelPending) as info:
+        tr.translate("привет", "en")
+    assert info.value.keys == (pkg.key,) and info.value.source_lang == "ru"
+    assert "Russian" in str(info.value)
+    assert done.wait(5)
+    assert calls == [(pkg.key, "")] and store.is_installed(pkg)
+    assert tr.translate("привет", "en") == Translation("hi", "ru")
+    assert loaded == [pkg.key]  # no model was loaded while it was pending
+
+
+def test_background_download_failure_is_reported_then_backs_off(tmp_path):
+    import threading
+
+    import requests
+
+    from chatlens.translate import ModelPending
+
+    store = lt.ModelStore(tmp_path, session=MagicMock())
+    store.index, _ = make_index(tmp_path / "idx")
+    store.session.get.side_effect = requests.ConnectionError("down")
+    tr = lt.LocalTranslator(store)
+    tr._detector = _FakeDetector("ru")
+    done = threading.Event()
+    calls = []
+    tr.model_ready_callback = lambda key, err: (calls.append((key, err)), done.set())
+    with pytest.raises(ModelPending):
+        tr.translate("привет", "en")
+    assert done.wait(5)
+    assert calls[0][0] == "ru_en" and "down" in calls[0][1]
+    with pytest.raises(TranslationError, match="recently") as info:  # not pending again during the backoff
+        tr.translate("привет", "en")
+    assert not isinstance(info.value, ModelPending)
