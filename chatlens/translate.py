@@ -243,5 +243,22 @@ def make_translator(kind: str, deepl_key: str = "", libre_url: str = "", libre_k
     return CachedTranslator(inner)
 
 
-def detected_label(code: Optional[str]) -> str:
-    return (code or "?").split("-")[0].lower() or "?"
+LANGUAGE_NAMES = {
+    "ar": "Arabic", "az": "Azerbaijani", "bg": "Bulgarian", "bn": "Bengali", "ca": "Catalan", "cs": "Czech",
+    "da": "Danish", "de": "German", "el": "Greek", "en": "English", "eo": "Esperanto", "es": "Spanish",
+    "et": "Estonian", "eu": "Basque", "fa": "Persian", "fi": "Finnish", "fr": "French", "ga": "Irish",
+    "gl": "Galician", "he": "Hebrew", "iw": "Hebrew", "hi": "Hindi", "hu": "Hungarian", "id": "Indonesian",
+    "it": "Italian", "ja": "Japanese", "ko": "Korean", "ky": "Kyrgyz", "lt": "Lithuanian", "lv": "Latvian",
+    "ms": "Malay", "nb": "Norwegian", "no": "Norwegian", "nl": "Dutch", "pb": "Portuguese", "pl": "Polish",
+    "pt": "Portuguese", "ro": "Romanian", "ru": "Russian", "sk": "Slovak", "sl": "Slovenian", "sq": "Albanian",
+    "sr": "Serbian", "sv": "Swedish", "sw": "Swahili", "th": "Thai", "tl": "Tagalog", "tr": "Turkish",
+    "uk": "Ukrainian", "ur": "Urdu", "vi": "Vietnamese", "zh": "Chinese", "zt": "Chinese",
+}
+
+
+def language_name(code: Optional[str]) -> str:
+    """'ru' -> 'Russian', 'zh-CN' -> 'Chinese'; unknown codes are shown as-is."""
+    if not code:
+        return ""
+    base = code.split("-")[0].lower()
+    return LANGUAGE_NAMES.get(base, code)

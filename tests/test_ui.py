@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QImage, QTextCursor
 from PySide6.QtTest import QTest
 
 from chatlens.capture import ImageBackend, qimage_to_rgb, rgb_to_qimage
@@ -61,7 +61,7 @@ def test_translation_window_renders_and_caps(qapp):
     tw = TranslationWindow(font_size=12, show_original=True, max_entries=3)
     tw.add_entries([ChatEntry("привет", "hello", "Vlad:", "ru")])
     text = tw.view.toPlainText()
-    assert "hello" in text and "привет" in text and "Vlad:" in text and "[ru]" in text
+    assert "hello" in text and "привет" in text and "Vlad:" in text and "Russian" in text
     tw.set_show_original(False)
     assert "привет" not in tw.view.toPlainText()
     tw.add_entries([ChatEntry(f"m{i}", f"t{i}") for i in range(4)])
@@ -265,3 +265,35 @@ def test_preview_does_not_grow_with_each_frame(qapp):
         sizes.append((w.preview.width(), w.preview.height(), w.width(), w.height()))
     assert sizes[-1] == sizes[1], sizes
     assert w.preview.height() <= 200
+
+
+def test_right_click_ignore_removes_entry_and_updates_settings(qapp):
+    app = _fake_app()
+    try:
+        app.tw.show()
+        app.tw.add_entries([ChatEntry("Добро пожаловать!", "Welcome!", "Server:", "ru"),
+                            ChatEntry("привет", "hi", "Vlad:", "ru")])
+        QTest.qWait(10)
+        block1 = app.tw.view.document().findBlockByNumber(1)
+        pos = app.tw.view.cursorRect(QTextCursor(block1)).center()
+        assert app.tw.entry_at(pos).original == "привет"
+        app.tw.ignore_entry(app.tw.entries()[0])
+        assert [e.original for e in app.tw.entries()] == ["привет"]
+        assert app.settings.ignore_phrases == ["Добро пожаловать!"]
+        assert app.main.ignore_list() == ["Добро пожаловать!"]
+        app.add_ignore("добро пожаловать")  # same after normalising: no duplicate
+        assert app.settings.ignore_phrases == ["Добро пожаловать!"]
+        assert "добропожаловать" in app._processor_config().ignore_phrases
+    finally:
+        app.shutdown()
+
+
+def test_ignore_box_saves_after_typing(qapp):
+    from chatlens.ui.main_window import MainWindow
+
+    w = MainWindow(Settings())
+    got = []
+    w.settingChanged.connect(lambda n, v: got.append((n, v)))
+    w.ignore_edit.setPlainText("Welcome to the server\n\n  gg  ")
+    assert _wait_for(lambda: got, 3000)
+    assert got[-1] == ("ignore_phrases", ["Welcome to the server", "gg"])

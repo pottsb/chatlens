@@ -12,6 +12,7 @@ from PySide6.QtGui import QAction, QCloseEvent, QFont
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QTextBrowser, QToolButton, QVBoxLayout, QWidget
 
 from chatlens.pipeline import ChatEntry
+from chatlens.translate import language_name
 
 STYLE = """
 QWidget#TranslationWindow { background: #15171c; }
@@ -25,6 +26,7 @@ QLabel { color: #9aa0aa; }
 
 class TranslationWindow(QWidget):
     closed = Signal()
+    ignoreRequested = Signal(str)  # the line's text, to add to the ignore list
     settingsChanged = Signal(dict)  # keys: font_size, always_on_top, show_original
 
     def __init__(self, font_size: int = 14, show_original: bool = True, always_on_top: bool = False,
@@ -63,6 +65,8 @@ class TranslationWindow(QWidget):
         self.view.setOpenLinks(False)
         self.view.setReadOnly(True)
         self.view.document().setDocumentMargin(4)
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self._context_menu)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -177,7 +181,7 @@ class TranslationWindow(QWidget):
         ts = time.strftime("%H:%M", time.localtime(e.timestamp))
         parts = [f'<p style="margin:0 0 6px 0;"><span style="color:#6b7280;font-size:{small}pt;">{ts}</span> ']
         if e.source_lang and e.needs_translation:
-            parts.append(f'<span style="color:#a78bfa;font-size:{small}pt;">[{html.escape(e.source_lang)}]</span> ')
+            parts.append(f'<span style="color:#a78bfa;font-size:{small}pt;">{html.escape(language_name(e.source_lang))}</span> ')
         if e.prefix:
             parts.append(f'<b style="color:#7dd3fc;">{html.escape(e.prefix)}</b> ')
         if e.error:
@@ -191,6 +195,33 @@ class TranslationWindow(QWidget):
             parts.append(f'<span style="color:#b6bcc6;">{html.escape(e.original)}</span>')
         parts.append("</p>")
         return "".join(parts)
+
+    # ---- right-click: ignore a line ---------------------------------------
+    def entry_at(self, pos) -> Optional[ChatEntry]:
+        """The entry under a viewport position (each entry is one text block)."""
+        block = self.view.cursorForPosition(pos).block().blockNumber()
+        items = list(self._entries)
+        return items[block] if 0 <= block < len(items) else None
+
+    def _context_menu(self, pos) -> None:
+        menu = self.view.createStandardContextMenu(pos)
+        entry = self.entry_at(pos)
+        if entry is not None:
+            menu.addSeparator()
+            act = menu.addAction("Ignore this line from now on")
+            act.setToolTip("Lines like this (menus, UI text, bot messages) won't be translated again")
+            act.triggered.connect(lambda: self.ignore_entry(entry))
+        menu.exec(self.view.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def ignore_entry(self, entry: ChatEntry) -> None:
+        key = entry.original
+        self.ignoreRequested.emit(key)
+        kept = [e for e in self._entries if e.original != key]
+        self._entries.clear()
+        self._entries.extend(kept)
+        self._render_all()
+        self._update_count()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.closed.emit()

@@ -15,6 +15,7 @@ from chatlens import __version__
 from chatlens.capture import CaptureBackend, ImageBackend, make_backend, rgb_to_qimage
 from chatlens.config import Region, Settings
 from chatlens.pipeline import ChatEntry, Processor, ProcessorConfig, Watcher
+from chatlens.textutil import normalize
 from chatlens.translate import make_translator
 from chatlens.ui.main_window import MainWindow
 from chatlens.ui.selector import RegionSelector, find_screen
@@ -22,7 +23,8 @@ from chatlens.ui.translation_window import TranslationWindow
 
 log = logging.getLogger("chatlens")
 
-PROCESSOR_FIELDS = {"target_lang", "split_speaker", "show_english", "ocr_extra_scripts", "min_confidence", "upscale_small_text"}
+PROCESSOR_FIELDS = {"target_lang", "split_speaker", "show_english", "ocr_extra_scripts", "min_confidence",
+                    "upscale_small_text", "chat_lines_only", "ignore_phrases"}
 QUIET_QT_LOG_RULES = "qt.multimedia.ffmpeg.info=false\nqt.qpa.services.warning=false"
 TRANSLATOR_FIELDS = {"translator", "deepl_key", "libre_url", "libre_key", "gcloud_key"}
 
@@ -85,6 +87,7 @@ class ChatLensApp(QObject):
         self.main.manageModelsRequested.connect(self.manage_models)
         self.main.closing.connect(self.shutdown)
         self.tw.settingsChanged.connect(self._on_tw_setting)
+        self.tw.ignoreRequested.connect(self.add_ignore)
 
         self._last_error = ""
         self._refresh_sources()
@@ -99,7 +102,8 @@ class ChatLensApp(QObject):
     def _processor_config(self) -> ProcessorConfig:
         s = self.settings
         return ProcessorConfig(s.target_lang, s.split_speaker, s.show_english, tuple(s.ocr_extra_scripts),
-                               s.min_confidence, s.upscale_small_text)
+                               s.min_confidence, s.upscale_small_text, s.chat_lines_only,
+                               frozenset(k for k in (normalize(p) for p in s.ignore_phrases) if k))
 
     def _make_translator(self):
         s = self.settings
@@ -283,6 +287,15 @@ class ChatLensApp(QObject):
             self.tw.set_always_on_top(value)
         elif name == "show_original":
             self.tw.set_show_original(value)
+
+    def add_ignore(self, text: str) -> None:
+        key = normalize(text)
+        if not key or key in {normalize(p) for p in self.settings.ignore_phrases}:
+            return
+        phrases = [*self.settings.ignore_phrases, text.strip()]
+        self.main.set_ignore_list(phrases)
+        self.on_setting("ignore_phrases", phrases)
+        self.main.set_status(f"Ignoring “{text.strip()[:40]}”; edit the list under Ignore")
 
     def _on_tw_setting(self, changes: dict) -> None:
         for name, value in changes.items():

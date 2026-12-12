@@ -181,3 +181,27 @@ def test_real_ocr_small_font_upscaling(cjk_font_path):
     got = " ".join(ln.text for ln in eng.recognize(img))
     assert eng._scale and eng._scale > 1.0
     assert "привет" in got.lower()
+
+
+def test_non_english_target_translates_english_and_skips_target(qapp):
+    lines = ["Mike: anyone want to group up", "Hans: wie geht es dir"]
+    table = {"anyone want to group up": Translation("will jemand eine Gruppe bilden", "en"),
+             "wie geht es dir": Translation("wie geht es dir", "de")}
+    p, tr, _, got, _ = make_processor(lines, table, target_lang="de")
+    p.process(np.zeros((8, 8, 3), np.uint8))
+    assert sorted(tr.calls) == sorted(table)  # English isn't pre-filtered when the target is German
+    assert [e.translated for e in got] == ["will jemand eine Gruppe bilden"]  # German line dropped
+    p.shutdown()
+
+
+def test_chat_lines_only_and_ignore_list(qapp):
+    from chatlens.textutil import normalize
+
+    lines = ["Applications", "Vlad: привет", "Server: Добро пожаловать!", "Documents"]
+    table = {"привет": Translation("hi", "ru"), "Добро пожаловать!": Translation("Welcome!", "ru")}
+    p, tr, _, got, _ = make_processor(lines, table, chat_lines_only=True,
+                                      ignore_phrases=frozenset({normalize("Добро пожаловать")}))
+    p.process(np.zeros((8, 8, 3), np.uint8))
+    assert [e.translated for e in got] == ["hi"]
+    assert tr.calls == ["привет"]  # menu words and the ignored greeting never reach the translator
+    p.shutdown()

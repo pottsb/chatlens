@@ -76,6 +76,8 @@ captured by any screen reader. If the game runs as administrator, run ChatLens a
 | Translate into | Target language (English by default) |
 | Service | **Offline on this PC (default, free)**: see below. **Google (free, unofficial)**: no key, but Google often blocks it (HTTP 429). **Google Cloud**: official API key. **DeepL**: API key (free tier: 500k chars/month). **LibreTranslate**: self-host it or use an instance with a key |
 | Keep player names untranslated | `[Team] Name: message` → only `message` is translated |
+| Only translate chat lines | Skip anything without a speaker (`Name: message`): menus, the start menu, tooltips, system text |
+| Never translate these lines | Your ignore list. Easiest way to add to it: right-click a line in the translation window → **Ignore this line from now on** |
 | Extra scripts | The base OCR model reads Chinese, Japanese and Latin script. Tick Cyrillic, Korean, Arabic… to read those too (each adds a little CPU per change) |
 | Check every | How often the region is grabbed. OCR runs only when the pixels change |
 | Min. confidence | Drop OCR lines below this score (raise it if junk appears) |
@@ -91,6 +93,10 @@ models (OPUS-MT based, about 45 languages). Each language is a one-time download
 - Click **Download languages for offline use…** to fetch the languages you expect before a match.
   Anything you skip is downloaded automatically the first time it shows up in chat; the
   status bar shows progress, and that line waits until the download finishes.
+- Lines already in your target language are skipped. Short Latin-script text that isn't clearly
+  foreign (menu labels like "Applications" or "Documents", one-word slang) is left alone rather
+  than guessed at, so a menu opening over the chat doesn't produce junk. The cost: very short
+  phrases such as "hola" or "danke" may not be translated.
 - Target languages other than English are reached through English (e.g. Spanish → English → German).
 - Quality is good for Russian, Spanish, Japanese, Chinese, Turkish and other European languages.
   **Korean is poor** with the current Argos model; for Korean-heavy chat, DeepL or Google Cloud

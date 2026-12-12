@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -128,6 +129,23 @@ class MainWindow(QMainWindow):
         form.addRow(self.show_english)
         root.addWidget(tr)
 
+        # ---- ignoring menus / UI text -------------------------------------
+        ign = QGroupBox("Ignore")
+        ign_layout = QVBoxLayout(ign)
+        self.chat_only = QCheckBox("Only translate chat lines (with a player name, like “Name: message”)")
+        self.chat_only.setToolTip("Skips menus, the start menu, tooltips and other UI text that has no speaker")
+        ign_layout.addWidget(self.chat_only)
+        ign_layout.addWidget(QLabel("Never translate these lines (one per line; or right-click a line in the "
+                                    "translation window → Ignore):"))
+        self.ignore_edit = QPlainTextEdit()
+        self.ignore_edit.setPlaceholderText("e.g. Welcome to the server!")
+        self.ignore_edit.setFixedHeight(80)
+        ign_layout.addWidget(self.ignore_edit)
+        self._ignore_timer = QTimer(self)
+        self._ignore_timer.setSingleShot(True)
+        self._ignore_timer.setInterval(700)  # save shortly after typing stops
+        root.addWidget(ign)
+
         # ---- OCR -------------------------------------------------------------
         ocr = QGroupBox("Text recognition")
         ocr_layout = QVBoxLayout(ocr)
@@ -190,6 +208,8 @@ class MainWindow(QMainWindow):
         self.libre_key.setText(s.libre_key)
         self.split_speaker.setChecked(s.split_speaker)
         self.show_english.setChecked(s.show_english)
+        self.chat_only.setChecked(s.chat_lines_only)
+        self.ignore_edit.setPlainText("\n".join(s.ignore_phrases))
         for key, cb in self.script_boxes.items():
             cb.setChecked(key in s.ocr_extra_scripts)
         self.interval.setValue(s.interval_ms)
@@ -227,6 +247,9 @@ class MainWindow(QMainWindow):
         self.libre_key.editingFinished.connect(lambda: self._emit("libre_key", self.libre_key.text().strip()))
         self.split_speaker.toggled.connect(lambda v: self._emit("split_speaker", v))
         self.show_english.toggled.connect(lambda v: self._emit("show_english", v))
+        self.chat_only.toggled.connect(lambda v: self._emit("chat_lines_only", v))
+        self.ignore_edit.textChanged.connect(lambda: None if self._loading else self._ignore_timer.start())
+        self._ignore_timer.timeout.connect(lambda: self._emit("ignore_phrases", self.ignore_list()))
         for cb in self.script_boxes.values():
             cb.toggled.connect(lambda _v: self._emit("ocr_extra_scripts", self.selected_scripts()))
         self.interval.valueChanged.connect(lambda v: self._emit("interval_ms", v))
@@ -281,6 +304,15 @@ class MainWindow(QMainWindow):
         self.status.showMessage(text)
 
     # sync from translation window toolbar
+    def ignore_list(self) -> list[str]:
+        return [ln.strip() for ln in self.ignore_edit.toPlainText().splitlines() if ln.strip()]
+
+    def set_ignore_list(self, phrases: list[str]) -> None:
+        self._loading = True
+        self._ignore_timer.stop()
+        self.ignore_edit.setPlainText("\n".join(phrases))
+        self._loading = False
+
     def reflect(self, name: str, value) -> None:
         self._loading = True
         if name == "font_size":

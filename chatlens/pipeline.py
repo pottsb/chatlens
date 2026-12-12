@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 from chatlens.capture import CaptureBackend
 from chatlens.config import Region
-from chatlens.textutil import Verdict, classify, normalize, split_speaker
+from chatlens.textutil import Verdict, classify, letter_count, normalize, split_speaker
 from chatlens.tracker import LineTracker
 from chatlens.translate import TranslationError, same_language
 
@@ -39,6 +39,8 @@ class ProcessorConfig:
     extra_scripts: tuple[str, ...] = ("cyrillic", "korean")
     min_confidence: float = 0.6
     upscale_small_text: bool = True
+    chat_lines_only: bool = False  # drop lines without a "Name:" / "[Tag] Name:" speaker
+    ignore_phrases: frozenset[str] = frozenset()  # normalize()d lines to never translate
 
 
 def frame_signature(frame: np.ndarray) -> np.ndarray:
@@ -154,9 +156,21 @@ class Processor(QObject):
             return []
         cfg = self.config
         jobs = []
+        english_target = cfg.target_lang.split("-")[0].lower() == "en"
         for text in fresh:
-            prefix, msg = split_speaker(text) if cfg.split_speaker else ("", text.strip())
-            verdict = classify(msg)
+            prefix, msg = split_speaker(text) if (cfg.split_speaker or cfg.chat_lines_only) else ("", text.strip())
+            if cfg.chat_lines_only and not prefix:
+                continue  # menus, UI labels, system text
+            if not cfg.split_speaker:
+                prefix, msg = "", text.strip()
+            if cfg.ignore_phrases and (normalize(text) in cfg.ignore_phrases or normalize(msg) in cfg.ignore_phrases):
+                continue
+            if letter_count(msg) == 0:
+                verdict = Verdict.ENGLISH  # numbers/punctuation only: nothing to translate
+            elif english_target:
+                verdict = classify(msg)  # cheap local check: obvious English never leaves the PC
+            else:
+                verdict = Verdict.UNSURE  # the translator decides; it skips lines already in the target
             fut = None
             if verdict is not Verdict.ENGLISH:
                 fut = self._pool.submit(self._translator.translate, msg, cfg.target_lang)

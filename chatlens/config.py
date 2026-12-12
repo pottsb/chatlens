@@ -52,6 +52,8 @@ class Settings:
     split_speaker: bool = True
     show_original: bool = True
     show_english: bool = False  # also list lines that needed no translation
+    chat_lines_only: bool = False  # only lines with a speaker ("Name: message")
+    ignore_phrases: list[str] = field(default_factory=list)
     font_size: int = 14
     window_opacity: float = 0.95
     always_on_top: bool = False

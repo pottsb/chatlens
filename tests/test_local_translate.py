@@ -162,7 +162,7 @@ class _FakeDetector:
     def __init__(self, answer):
         self.answer = answer
 
-    def detect(self, text):
+    def detect(self, text, target="en"):
         return self.answer
 
 
@@ -177,6 +177,40 @@ def test_local_translator_flow(tmp_path):
     assert tr.translate("good game", "en") == Translation("good game", "en")
     tr._detector = _FakeDetector(None)
     assert tr.translate("xqzt", "en") == Translation("xqzt", "")
+
+
+MENU_WORDS = ["Applications", "Documents", "Dolphin", "Firefox Web Browser", "rotate b", "Places", "Favorites",
+              "Konsole", "Power", "Discover", "Sleep", "Search", "Pictures", "System Settings", "Recently Added"]
+
+
+def test_menu_and_ui_words_are_not_foreign():
+    det = lt.LocalTranslator(_FakeStoreAllLangs()).detector()
+    wrong = {w: det.detect(w, "en") for w in MENU_WORDS if det.detect(w, "en") not in (None, "en")}
+    assert wrong == {}
+
+
+def test_foreign_sentences_still_detected():
+    det = lt.LocalTranslator(_FakeStoreAllLangs()).detector()
+    cases = {"necesito ayuda por favor": "es", "vamos pessoal bora": "pt", "bonjour tout le monde": "fr",
+             "wie geht es dir heute": "de", "alguien quiere jugar": "es", "merci beaucoup": "fr",
+             "ciao a tutti": "it", "привет всем": "ru", "같이 하실래요?": "ko", "我们需要更多的治疗": "zh"}
+    assert {s: det.detect(s, "en") for s in cases} == cases
+
+
+def test_detection_respects_target_language():
+    det = lt.LocalTranslator(_FakeStoreAllLangs()).detector()
+    assert det.detect("wie geht es dir heute", "de") == "de"  # already in the target: skip
+    assert det.detect("anyone want to group up for the raid tonight", "de") == "en"  # English → German
+    assert det.detect("привет всем", "ru") == "ru"
+
+
+class _FakeStoreAllLangs:
+    def __init__(self):
+        codes = ["ar", "bg", "ca", "cs", "da", "de", "el", "es", "et", "fa", "fi", "fr", "he", "hi", "hu", "id",
+                 "it", "ja", "ko", "lt", "lv", "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sq", "sv", "th",
+                 "tl", "tr", "uk", "ur", "vi", "zh"]
+        pkgs = {(c, "en"): lt.Package(c, "en", c, "English", "1", "x") for c in codes}
+        self.index = type("I", (), {"packages": lambda s: pkgs})()
 
 
 def test_real_language_detector():

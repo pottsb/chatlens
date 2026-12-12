@@ -302,7 +302,18 @@ def _find_model_dir(root: Path) -> Optional[Path]:
 
 
 class LanguageDetector:
-    """Lingua restricted to languages we can translate, with script-aware preprocessing."""
+    """Lingua restricted to languages we can translate, with script-aware preprocessing.
+
+    Latin-script text is the hard case: short English UI words ("Applications", "Documents",
+    "Dolphin") look like French, Catalan or Tagalog to any detector. So for Latin script we only
+    call a line foreign when the detector is clearly confident *and* the target language is
+    clearly ruled out; everything else is treated as "not foreign" and left alone.
+    """
+
+    # Measured on chat lines and desktop/menu labels: real foreign sentences score 0.5–0.9 with
+    # English near 0; UI words top out around 0.35–0.5 with English still at 0.1 or more.
+    LATIN_MIN_CONFIDENCE = 0.4
+    LATIN_MAX_TARGET_CONFIDENCE = 0.1
 
     def __init__(self, codes: list[str]) -> None:
         from lingua import IsoCode639_1, LanguageDetectorBuilder
@@ -312,15 +323,32 @@ class LanguageDetector:
             iso = getattr(IsoCode639_1, c.upper(), None)
             if iso is not None:
                 isos.append(iso)
-        self._detector = LanguageDetectorBuilder.from_iso_codes_639_1(*isos).with_minimum_relative_distance(0.05).build()
+        self._detector = LanguageDetectorBuilder.from_iso_codes_639_1(*isos).build()
 
-    def detect(self, text: str) -> Optional[str]:
-        # Mixed lines like "ok Vlad привет": judge by the non-Latin part.
+    def confidences(self, text: str) -> list[tuple[str, float]]:
+        return [(c.language.iso_code_639_1.name.lower(), float(c.value))
+                for c in self._detector.compute_language_confidence_values(text)]
+
+    def detect(self, text: str, target: str = "en") -> Optional[str]:
+        """Source language code, the target code if the line is already in it, or None if unsure."""
+        target = target.split("-")[0].lower()
         non_latin = [ch for ch in text if char_script(ch) not in (None, Script.LATIN)]
         if len(non_latin) >= 2:
+            # Mixed lines like "ok Vlad привет": judge by the non-Latin part. Scripts like
+            # Cyrillic, Hangul or kana narrow things down enough to trust the top guess.
             text = "".join(ch for ch in text if char_script(ch) is not Script.LATIN)
-        lang = self._detector.detect_language_of(text)
-        return lang.iso_code_639_1.name.lower() if lang is not None else None
+            conf = self.confidences(text)
+            return conf[0][0] if conf and conf[0][1] > 0 else None
+        conf = self.confidences(text)
+        if not conf:
+            return None
+        top, top_value = conf[0]
+        if top == target:
+            return target
+        target_value = next((v for code, v in conf if code == target), 0.0)
+        if top_value < self.LATIN_MIN_CONFIDENCE or target_value >= self.LATIN_MAX_TARGET_CONFIDENCE:
+            return None
+        return top
 
 
 class LocalTranslator(Translator):
@@ -348,11 +376,11 @@ class LocalTranslator(Translator):
             return self._detector
 
     def translate(self, text: str, target: str) -> Translation:
-        src = self.detector().detect(text)
-        if src is None:
-            # Too ambiguous to tell (usually short slang or OCR noise): pass it through untouched.
-            return Translation(text, "")
         tgt = argos_code(target)
+        src = self.detector().detect(text, "zh" if tgt == "zt" else tgt)
+        if src is None:
+            # Not clearly foreign (UI labels, short slang, OCR noise): leave it untranslated.
+            return Translation(text, "")
         if same_language(src, tgt):
             return Translation(text, src)
         out = text
