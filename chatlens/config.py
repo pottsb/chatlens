@@ -64,6 +64,7 @@ class Settings:
     translation_geometry: str = ""  # hex of QWidget.saveGeometry()
     control_geometry: str = ""
     auto_start: bool = False  # start watching the saved region on launch
+    onboarded: bool = False  # first-run setup wizard completed (or skipped)
 
     # ---- persistence -------------------------------------------------
     @classmethod

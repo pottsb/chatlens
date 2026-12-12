@@ -1,4 +1,4 @@
-"""Dialog to pre-download offline translation models, so a match isn't interrupted by a download."""
+"""Offline language-pack picker, used by the models dialog and the first-run setup wizard."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
+    QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
@@ -17,6 +18,10 @@ from PySide6.QtWidgets import (
 )
 
 APPROX_MB_PER_MODEL = 150  # rough average; real models are about 75–300 MB
+
+DEFAULT_INFO = ("Tick the languages you expect to see in chat. Each pack is about 75–300 MB and is "
+                "downloaded once. Languages you skip are fetched automatically the first time they "
+                "appear (translation pauses while that happens).")
 
 
 class _Job(QObject):
@@ -37,21 +42,24 @@ class _Job(QObject):
             self.done.emit(None, str(exc))
 
 
-class ModelsDialog(QDialog):
-    def __init__(self, store, target: str, parent: Optional[QWidget] = None) -> None:
+class LanguagePackPicker(QWidget):
+    """Checklist of offline language packs with background download, progress and cancel."""
+
+    busyChanged = Signal(bool)
+    downloadsFinished = Signal(int, str)  # models installed, error ("" on success)
+
+    def __init__(self, store, target: str, parent: Optional[QWidget] = None, info_text: str = DEFAULT_INFO,
+                 show_download_button: bool = True) -> None:
         super().__init__(parent)
         from chatlens.local_translate import argos_code
 
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self._closing = False
-
         self.store = store
         self.target = argos_code(target)
-        self.setWindowTitle("Offline translation models")
-        self.resize(420, 560)
+        self._info_text = info_text
         self._thread: Optional[QThread] = None
         self._job: Optional[_Job] = None
         self._jobs: list[_Job] = []
+        self.loaded = False
 
         self.info = QLabel("Loading the list of languages…")
         self.info.setTextFormat(Qt.TextFormat.PlainText)  # shows index names / exception text
@@ -64,30 +72,30 @@ class ModelsDialog(QDialog):
         self.status.setWordWrap(True)
         self.download_btn = QPushButton("Download selected")
         self.download_btn.setEnabled(False)
+        self.download_btn.setVisible(show_download_button)
         self.cancel_btn = QPushButton("Cancel download")
         self.cancel_btn.hide()
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        self.close_btn = buttons.button(QDialogButtonBox.StandardButton.Close)
-        buttons.addButton(self.download_btn, QDialogButtonBox.ButtonRole.ActionRole)
-        buttons.addButton(self.cancel_btn, QDialogButtonBox.ButtonRole.ActionRole)
-        buttons.rejected.connect(self.reject)
-        self.download_btn.clicked.connect(self._download)
-        self.cancel_btn.clicked.connect(self._cancel)
+        self.download_btn.clicked.connect(self.download)
+        self.cancel_btn.clicked.connect(self.cancel)
         self.list.itemChanged.connect(lambda _item: self._update_summary())
 
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.summary, 1)
+        buttons.addWidget(self.cancel_btn)
+        buttons.addWidget(self.download_btn)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.info)
         layout.addWidget(self.list, 1)
-        layout.addWidget(self.summary)
+        layout.addLayout(buttons)
         layout.addWidget(self.status)
-        layout.addWidget(buttons)
 
         self._start(lambda job: self.store.index.packages(), self._on_index)
 
     # ---- background work -------------------------------------------------
     def _start(self, fn, on_done) -> None:
-        # Parented to the dialog (C++ owns it, so dropping Python references never destroys a running
-        # thread); the dialog refuses to close until the thread has finished.
+        # Parented to this widget (C++ owns it, so dropping Python references never destroys a running
+        # thread); owners refuse to close until busy() is False.
         thread = QThread(self)
         job = _Job(fn)
         job.moveToThread(thread)
@@ -101,16 +109,16 @@ class ModelsDialog(QDialog):
         self._jobs.append(job)  # keep the wrapper alive until Qt deletes the job (deleteLater)
         self._thread, self._job = thread, job
         thread.start()
+        self.busyChanged.emit(True)
 
     def _thread_finished(self, thread: QThread) -> None:
         if thread is not self._thread:
             return  # an earlier job's late notification
         self._thread = None
         self._job = None
-        if self._closing:
-            super().reject()
+        self.busyChanged.emit(False)
 
-    def _busy(self) -> bool:
+    def busy(self) -> bool:
         return self._thread is not None
 
     # ---- steps --------------------------------------------------------------
@@ -123,11 +131,9 @@ class ModelsDialog(QDialog):
         except Exception as exc:
             self.info.setText(str(exc))
             return
-        self.info.setText(
-            "Tick the languages you expect to see in chat. Each model is about 75–300 MB and is "
-            "downloaded once. Languages you don't download here are fetched automatically the first "
-            "time they appear.")
+        self.info.setText(self._info_text)
         self.list.blockSignals(True)
+        self.list.clear()
         for name, pkgs in route_pkgs:
             installed = all(self.store.is_installed(p) for p in pkgs)
             item = QListWidgetItem(name + ("  — installed" if installed else ""))
@@ -141,9 +147,10 @@ class ModelsDialog(QDialog):
             self.list.addItem(item)
         self.list.blockSignals(False)
         self.download_btn.setEnabled(True)
+        self.loaded = True
         self._update_summary()
 
-    def _pending_packages(self) -> list:
+    def pending_packages(self) -> list:
         todo = []
         for i in range(self.list.count()):
             item = self.list.item(i)
@@ -153,11 +160,19 @@ class ModelsDialog(QDialog):
                         todo.append(p)
         return todo
 
+    def set_checked(self, codes: set[str]) -> None:
+        """Tick the (not yet installed) languages whose source code is in `codes`."""
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            pkgs = item.data(Qt.ItemDataRole.UserRole)
+            if item.flags() & Qt.ItemFlag.ItemIsEnabled and pkgs and pkgs[0].from_code in codes:
+                item.setCheckState(Qt.CheckState.Checked)
+
     def _update_summary(self) -> None:
         selected = sum(1 for i in range(self.list.count())
                        if self.list.item(i).flags() & Qt.ItemFlag.ItemIsEnabled
                        and self.list.item(i).checkState() == Qt.CheckState.Checked)
-        models = len(self._pending_packages())
+        models = len(self.pending_packages())
         if not selected:
             self.summary.setText("Nothing selected.")
         else:
@@ -180,11 +195,12 @@ class ModelsDialog(QDialog):
             out.append((pkgs[0].from_name, pkgs))
         return out
 
-    def _download(self) -> None:
-        todo = self._pending_packages()
+    def download(self) -> bool:
+        """Start downloading the ticked packs. Returns False if there was nothing to do."""
+        todo = self.pending_packages()
         if not todo:
             self.status.setText("Nothing to download.")
-            return
+            return False
         self.download_btn.setEnabled(False)
         self.list.setEnabled(False)
         self.cancel_btn.setEnabled(True)
@@ -197,21 +213,71 @@ class ModelsDialog(QDialog):
             return len(todo)
 
         self._start(work, self._on_downloaded)
+        return True
 
     def _on_downloaded(self, count, error: str) -> None:
         self.cancel_btn.hide()
-        if self._closing:
-            return
-        self.status.setText(f"Stopped: {error}" if error else f"Done. {count} model(s) installed.")
-        self.list.clear()
+        self.status.setText(f"Stopped: {error}" if error else f"Done. {count} language pack(s) installed.")
         self.list.setEnabled(True)
         self._on_index(None, "")
+        self.downloadsFinished.emit(count or 0, error)
 
-    def _cancel(self) -> None:
+    def cancel(self) -> None:
         if self._job is not None:
             self._job.cancel_requested = True
         self.cancel_btn.setEnabled(False)
         self.status.setText("Cancelling…")
+
+
+class ModelsDialog(QDialog):
+    def __init__(self, store, target: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle("Offline translation models")
+        self.resize(440, 580)
+        self._closing = False
+
+        self.picker = LanguagePackPicker(store, target, self)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.close_btn = buttons.button(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        self.picker.busyChanged.connect(self._busy_changed)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.picker, 1)
+        layout.addWidget(buttons)
+
+    # convenience accessors (tests and callers)
+    @property
+    def info(self) -> QLabel:
+        return self.picker.info
+
+    @property
+    def list(self) -> QListWidget:
+        return self.picker.list
+
+    @property
+    def status(self) -> QLabel:
+        return self.picker.status
+
+    @property
+    def summary(self) -> QLabel:
+        return self.picker.summary
+
+    @property
+    def download_btn(self) -> QPushButton:
+        return self.picker.download_btn
+
+    @property
+    def cancel_btn(self) -> QPushButton:
+        return self.picker.cancel_btn
+
+    def _busy(self) -> bool:
+        return self.picker.busy()
+
+    def _busy_changed(self, busy: bool) -> None:
+        if not busy and self._closing:
+            super().reject()
 
     def reject(self) -> None:
         """Close without blocking the GUI: a running job is asked to stop and the dialog closes when it does."""
@@ -219,10 +285,10 @@ class ModelsDialog(QDialog):
             super().reject()
             return
         self._closing = True
-        self._cancel()
-        self.download_btn.setEnabled(False)
+        self.picker.cancel()
         self.close_btn.setEnabled(False)
-        self.list.setEnabled(False)
+        self.picker.download_btn.setEnabled(False)
+        self.picker.list.setEnabled(False)
 
     def closeEvent(self, event) -> None:
         if self._busy():

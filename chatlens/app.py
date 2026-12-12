@@ -115,6 +115,7 @@ class ChatLensApp(QObject):
         self.main.settingChanged.connect(self.on_setting)
         self.main.backendChangeRequested.connect(self.change_backend)
         self.main.manageModelsRequested.connect(self.manage_models)
+        self.main.setupRequested.connect(self.run_setup)
         self.main.closing.connect(self.shutdown)
         self.tw.settingsChanged.connect(self._on_tw_setting)
         self.tw.ignoreRequested.connect(self.add_ignore)
@@ -309,6 +310,27 @@ class ChatLensApp(QObject):
         from chatlens.ui.models_dialog import ModelsDialog
 
         ModelsDialog(shared_store(), self.settings.target_lang, self.main).exec()
+
+    def run_setup(self, store_factory=None) -> bool:
+        """Show the setup wizard; apply its choices if accepted. Returns True if accepted."""
+        from chatlens.ui.onboarding import SetupWizard
+
+        wizard = SetupWizard(self.settings, store_factory, self.main)
+        accepted = wizard.exec() == SetupWizard.DialogCode.Accepted
+        if accepted:
+            for name, value in wizard.chosen_settings().items():
+                if getattr(self.settings, name) != value:
+                    self.on_setting(name, value)
+            self.main.load_settings(self.settings)
+            self._set_status("Setup done. Next: click “Select region…” and drag over the game's chat.")
+        elif not self.settings.onboarded:
+            self._set_status("Setup skipped: offline translation is on. Change it under Translation, "
+                             "or click “Run setup again…”.")
+        wizard.deleteLater()
+        if not self.settings.onboarded:
+            self.settings.onboarded = True  # don't ask again on every launch; the button re-runs it
+            self._save()
+        return accepted
 
     def change_backend(self, kind: str) -> None:
         if self._fixed_backend:
@@ -539,6 +561,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     app = ChatLensApp(settings, backend, save=not args.source_image)
     qapp.aboutToQuit.connect(app.shutdown)
     app.show()
+    if not settings.onboarded and not args.source_image:
+        QTimer.singleShot(0, app.run_setup)  # first run: once the main window is up
     return qapp.exec()
 
 

@@ -40,6 +40,7 @@ class MainWindow(QMainWindow):
     showTranslationsRequested = Signal()
     backendChangeRequested = Signal(str)
     manageModelsRequested = Signal()
+    setupRequested = Signal()
     settingChanged = Signal(str, object)  # field name, value
     closing = Signal()
 
@@ -137,6 +138,9 @@ class MainWindow(QMainWindow):
         form.addRow("Libre key", self.libre_key)
         form.addRow(self.split_speaker)
         form.addRow(self.show_english)
+        self.setup_btn = QPushButton("Run setup again…")
+        self.setup_btn.setToolTip("Choose the translation service and download language packs step by step")
+        form.addRow("", self.setup_btn)
         self._service_form = form
         root.addWidget(tr)
 
@@ -278,6 +282,7 @@ class MainWindow(QMainWindow):
         self.start_btn.clicked.connect(self.startStopRequested.emit)
         self.show_tr_btn.clicked.connect(self.showTranslationsRequested.emit)
         self.models_btn.clicked.connect(self.manageModelsRequested.emit)
+        self.setup_btn.clicked.connect(self.setupRequested.emit)
         self.backend_combo.currentIndexChanged.connect(
             lambda: None if self._loading else self.backendChangeRequested.emit(self.backend_combo.currentData()))
         self.target_combo.currentIndexChanged.connect(lambda: self._emit("target_lang", self.target_combo.currentData()))
