@@ -22,8 +22,18 @@ _ENGLISH_WORDS = set(
     gg wp glhf gl hf lol lmao rofl omg wtf brb afk np ty thx pls plz idk imo btw ez noob
     nice gj kk k ok hi hey hello bye cya yo sup what's go go! anyone someone everyone
     guys guy man bro dude mate kill killed dead die died revive rez res push pull ult
+    rush eco awp clutch lurk flank rotate bomb plant planted defuse smoke flash molly nade peek
+    baited bait noob nub bot bots tilt tilted carry throw throwing troll report kick vote site
+    long short ct round rounds save buy force half pistol rifle sniper ammo armor kit drop
+    kekw sadge copium pog poggers lul lulw monkas pepega rekt cringe based ratio sus gz grats
+    u hits hit given taken damage dmg hp kills deaths assists headshot hs specialist killed
     """.split()
 )
+
+
+def is_english_word(word: str) -> bool:
+    """True for common English words and gaming slang (lower-case input)."""
+    return word in _ENGLISH_WORDS
 
 # Letters that almost never appear in English text but are common in other Latin-script languages.
 _NON_ENGLISH_LATIN = set("áàâäãåąćčçďéèêëěęğíìîïıłľĺńňñóòôöõőøœřśšşßťúùûüůűýÿźžżæþð¿¡")

@@ -16,8 +16,9 @@ from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from chatlens.capture import CaptureBackend
 from chatlens.config import Region
 from chatlens.textutil import Verdict, classify, letter_count, normalize, split_speaker
+from chatlens.slang import gloss
 from chatlens.tracker import LineTracker
-from chatlens.translate import TranslationError, same_language
+from chatlens.translate import Translation, TranslationError, same_language
 
 log = logging.getLogger(__name__)
 
@@ -192,6 +193,14 @@ class Processor(QObject):
             if not cfg.split_speaker:
                 prefix, msg = "", text.strip()
             if cfg.ignore_phrases and (normalize(text) in cfg.ignore_phrases or normalize(msg) in cfg.ignore_phrases):
+                continue
+            slang = gloss(msg) if english_target else None
+            if slang is not None:
+                # Transliterated swears/shorthand ("BLYAT", "kurwa", "kkkk"): no detector or model
+                # handles these, so the built-in glossary answers directly.
+                fut = Future()
+                fut.set_result(Translation(slang.text, slang.lang))
+                jobs.append((text, prefix, msg, Verdict.FOREIGN, fut))
                 continue
             if letter_count(msg) == 0:
                 verdict = Verdict.ENGLISH  # numbers/punctuation only: nothing to translate

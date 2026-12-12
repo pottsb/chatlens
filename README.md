@@ -107,6 +107,12 @@ models (OPUS-MT based, about 45 languages). Each language is a one-time download
   foreign (menu labels like "Applications" or "Documents", one-word slang) is left alone rather
   than guessed at, so a menu opening over the chat doesn't produce junk. The cost: very short
   phrases such as "hola" or "danke" may not be translated.
+- Common gaming slang that no translator understands, like transliterated Russian swears
+  ("cyka blyat", "suka"), "kurwa", "caralho", "kkkk", "jajaja" or "ㅋㅋ", is translated from a
+  built-in glossary (when translating into English, with any service).
+- Short messages are recognised from common words ("el habla espanol", "hola amigos",
+  "dobra robota"), and missing Spanish/Portuguese accents are restored before offline
+  translation, which the models need ("el habla espanol" → "He speaks Spanish.").
 - Target languages other than English are reached through English (e.g. Spanish → English → German).
 - Quality is good for Russian, Spanish, Japanese, Chinese, Turkish and other European languages.
   **Korean is poor** with the current Argos model; for Korean-heavy chat, DeepL or Google Cloud

@@ -26,6 +26,7 @@ from typing import Callable, Optional
 import requests
 
 from chatlens import __version__
+from chatlens.slang import common_word_language, restore_accents, tied_languages
 from chatlens.textutil import Script, char_script
 from chatlens.translate import Translation, TranslationError, Translator, same_language
 
@@ -503,13 +504,26 @@ class LanguageDetector:
         conf = self.confidences(text)
         if not conf:
             return None
+        # Short chat ("el habla espanol", "hola amigos") is too short for confident statistics
+        # but obvious from its words: when most words are common words of one language, that wins.
+        words = common_word_language(text)
+        if words is not None:
+            lang, matched = words
+            if matched >= 2 or matched == len(text.split()):
+                return target if lang == target else lang
         top, top_value = conf[0]
         if top == target:
             return target
         target_value = next((v for code, v in conf if code == target), 0.0)
-        if top_value < self.LATIN_MIN_CONFIDENCE or target_value >= self.LATIN_MAX_TARGET_CONFIDENCE:
-            return None
-        return top
+        if top_value >= self.LATIN_MIN_CONFIDENCE and target_value < self.LATIN_MAX_TARGET_CONFIDENCE:
+            return top
+        # Ties between related languages ("vamos": es/pt): let the detector pick among them.
+        tied = tied_languages(text)
+        if tied and target not in tied and target_value < self.LATIN_MAX_TARGET_CONFIDENCE:
+            ranked = [code for code, _ in conf if code in tied]
+            if ranked:
+                return ranked[0]
+        return None
 
 
 class LocalTranslator(Translator):
@@ -548,7 +562,7 @@ class LocalTranslator(Translator):
             return Translation(text, src)
         ev = self.cancel_event
         cancelled = lambda: ev is not None and ev.is_set()  # noqa: E731
-        out = text
+        out = restore_accents(text, src)  # chat is typed without accents; the models need them
         for pkg in self.store.index.route(src, tgt):
             out = self.store.model(pkg, self._status, cancelled=cancelled).translate(out)
         return Translation(out, src)
