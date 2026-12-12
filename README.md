@@ -40,14 +40,21 @@ package folder.
 ## Run
 
 ```bash
-.venv/bin/chatlens          # Windows: .venv\Scripts\chatlens
+.venv/bin/chatlens          # Windows: .venv\Scripts\chatlens  (no console window)
+.venv/bin/chatlens-console  # same app, with log output in the terminal (for debugging)
 ```
 
 1. Click **Select region…**. Your screen is frozen full-screen; drag a box over the game's chat
-   and release. (Esc or right-click cancels.)
-2. Watching starts right away, and the **Translations** window opens. Drag it to another monitor;
-   its position is remembered.
+   and release. Esc or right-click cancels; Enter keeps the previous region.
+2. Watching starts right away, and the **Translations** window opens. Drag it to another monitor.
+   Its size and position are saved when ChatLens closes; on Wayland the compositor decides
+   where windows open, so use your desktop's window rules if it doesn't come back in place.
 3. Click **Stop watching** to pause. Use **Select region…** again whenever the chat moves.
+   Tick **Start watching when ChatLens opens** to skip the Start click next time.
+
+In the translation window: right-click a line to copy it or ignore it; **Ctrl +** / **Ctrl −**
+change the text size, **Ctrl+P** pins it above other windows, **Ctrl+L** clears it. If you
+scroll up, new lines don't yank you back down; a **↓ New messages** button takes you there.
 
 ### Wayland (KDE, GNOME, Hyprland…)
 
@@ -56,11 +63,11 @@ portal: when you click **Select region…**, the system asks which monitor to sh
 with the game. The share stays open while ChatLens runs. After a restart the system asks again,
 so pick the same monitor.
 
-To give the portal a proper app identity (and stop the "App info not found" warning), install
-the desktop entry:
+To add ChatLens to your app menu (this also gives the portal a proper app identity), run
+`./start.sh` once from a terminal so it installs, then:
 
 ```bash
-cp packaging/chatlens.desktop ~/.local/share/applications/
+packaging/install-desktop-entry.sh          # --uninstall removes it
 ```
 
 ### Windows
@@ -91,8 +98,11 @@ models (OPUS-MT based, about 45 languages). Each language is a one-time download
 (Windows). After that, translating a line takes about 20–100 ms and nothing leaves your PC.
 
 - Click **Download languages for offline use…** to fetch the languages you expect before a match.
-  Anything you skip is downloaded automatically the first time it shows up in chat; the
-  status bar shows progress, and that line waits until the download finishes.
+  Nothing is pre-selected; the dialog shows the approximate total before you start.
+  Anything you skip is downloaded automatically the first time it shows up in chat. Progress
+  appears as a banner in the translation window, and **translation pauses until that download
+  finishes** (lines that scroll out of the chat box meanwhile are missed), so pre-downloading
+  is worth it. A failed download is retried later with a growing delay, not on every line.
 - Lines already in your target language are skipped. Short Latin-script text that isn't clearly
   foreign (menu labels like "Applications" or "Documents", one-word slang) is left alone rather
   than guessed at, so a menu opening over the chat doesn't produce junk. The cost: very short
@@ -102,15 +112,24 @@ models (OPUS-MT based, about 45 languages). Each language is a one-time download
   **Korean is poor** with the current Argos model; for Korean-heavy chat, DeepL or Google Cloud
   does much better.
 
-Settings live in `~/.config/chatlens/settings.json` (Linux) or `%APPDATA%\ChatLens\settings.json`
-(Windows). `chatlens --reset` starts from defaults.
+Settings live in `~/.config/chatlens/settings.json` (Linux, readable only by you) or
+`%APPDATA%\ChatLens\settings.json` (Windows). API keys are stored there in plain text.
+A damaged settings file is kept as `settings.json.bad` and defaults are used. `chatlens --reset`
+starts from defaults.
+
+A log is written to `~/.local/share/chatlens/chatlens.log` (Linux) or
+`%LOCALAPPDATA%\ChatLens\chatlens.log` (Windows); attach it to bug reports.
 
 ## Privacy
 
-With the default offline service nothing is sent anywhere. OCR and translation both run
-locally; the network is used only to download models. With an online service, only the chat
-lines that look non-English are sent; lines already in English are filtered out on your machine. Uncertain Latin-script
-lines (e.g. Spanish without accents) are sent, and dropped if the service says they were English.
+With the default offline service no chat text is sent anywhere. OCR and translation both run
+locally; the network is used only to download models (which reveals to the model host which
+languages you fetch).
+
+With an online service and English as the target, obvious English lines are filtered out on
+your machine and the rest are sent; the service then tells us which were English. With any
+other target language, every chat line is sent, because the service has to detect the
+language. LibreTranslate servers must use https (except on your own machine).
 
 ## How it works
 

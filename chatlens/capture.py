@@ -94,19 +94,65 @@ class MssBackend(CaptureBackend):
 
         self._mss_mod = mss
         self._local = threading.local()
+        # mss enumerates monitors once per handle and caches them. Handles are per thread
+        # and can't be closed from another thread, so refresh() bumps a generation counter
+        # and each thread recreates its handle when it notices the counter moved.
+        self._generation = 0
+        self._gen_lock = threading.Lock()
+        self._watch_screens()
+
+    def _watch_screens(self) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        app = QGuiApplication.instance()
+        if app is None:
+            return
+        # Bound methods (not lambdas) so Qt drops the connections when this object dies.
+        app.screenAdded.connect(self._on_screen_added)
+        app.screenRemoved.connect(self._on_layout_changed)
+        for screen in QGuiApplication.screens():
+            screen.geometryChanged.connect(self._on_layout_changed)
+
+    def _on_screen_added(self, screen) -> None:
+        screen.geometryChanged.connect(self._on_layout_changed)
+        self.refresh()
+
+    def _on_layout_changed(self, *_args) -> None:
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Forget the cached monitor layout; the next call re-enumerates monitors."""
+        with self._gen_lock:
+            self._generation += 1
+        self._drop_local()  # this thread's handle can be closed right away
+
+    def _drop_local(self) -> None:
+        sct = getattr(self._local, "sct", None)
+        self._local.sct = None
+        if sct is not None:
+            try:
+                sct.close()
+            except Exception:  # pragma: no cover - best effort
+                log.debug("closing mss handle failed", exc_info=True)
 
     def _sct(self):
-        # mss handles are not thread-safe; keep one per thread.
+        # mss handles are not thread-safe; keep one per thread, recreated after refresh().
         sct = getattr(self._local, "sct", None)
+        gen = self._generation
+        if sct is not None and getattr(self._local, "gen", None) != gen:
+            self._drop_local()
+            sct = None
         if sct is None:
             sct = self._mss_mod.mss()
             self._local.sct = sct
+            self._local.gen = gen
         return sct
 
     def _monitors(self) -> list[dict]:
         return self._sct().monitors[1:]
 
     def sources(self) -> list[Source]:
+        self.refresh()
         out = []
         for i, m in enumerate(self._monitors(), start=1):
             out.append(
@@ -131,19 +177,33 @@ class MssBackend(CaptureBackend):
         arr = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)
         return arr[:, :, 2::-1].copy()
 
-    def request_snapshot(self, source_id: str) -> None:
+    def _retrying(self, fn):
+        """Run fn(); on failure (e.g. the monitor layout changed) refresh and try once more."""
+        try:
+            return fn()
+        except Exception:
+            log.debug("mss grab failed; refreshing monitor list and retrying", exc_info=True)
+            self.refresh()
+            return fn()
+
+    def _snapshot_once(self, source_id: str):
         mon = self._monitor(source_id)
         if mon is None:
-            self.errorOccurred.emit(f"Monitor {source_id} not found")
-            return
+            return None
+        return self._to_rgb(self._sct().grab(mon))
+
+    def request_snapshot(self, source_id: str) -> None:
         try:
-            frame = self._to_rgb(self._sct().grab(mon))
+            frame = self._retrying(lambda: self._snapshot_once(source_id))
         except Exception as exc:
             self.errorOccurred.emit(f"Screen capture failed: {exc}")
             return
+        if frame is None:
+            self.errorOccurred.emit(f"Monitor {source_id} not found")
+            return
         self.snapshotReady.emit(source_id, frame)
 
-    def grab(self, region: Region) -> Optional[np.ndarray]:
+    def _grab_once(self, region: Region) -> Optional[np.ndarray]:
         mon = self._monitor(region.source)
         if mon is None:
             return None
@@ -156,11 +216,11 @@ class MssBackend(CaptureBackend):
         box = {"left": mon["left"] + x0, "top": mon["top"] + y0, "width": w, "height": h}
         return self._to_rgb(self._sct().grab(box))
 
+    def grab(self, region: Region) -> Optional[np.ndarray]:
+        return self._retrying(lambda: self._grab_once(region))
+
     def close(self) -> None:
-        sct = getattr(self._local, "sct", None)
-        if sct is not None:
-            sct.close()
-            self._local.sct = None
+        self._drop_local()
 
 
 class QtScreenBackend(CaptureBackend):
@@ -181,6 +241,7 @@ class QtScreenBackend(CaptureBackend):
         self._sink.videoFrameChanged.connect(self._on_frame)
         self._capture.errorOccurred.connect(self._on_error)
         self._frame = None
+        self._image: Optional[QImage] = None  # self._frame converted once, reused until a new frame
         self._source: Optional[str] = None
         self._pending_snapshot: Optional[str] = None
         self.portal_mode = is_wayland()
@@ -202,6 +263,7 @@ class QtScreenBackend(CaptureBackend):
             return
         self._capture.stop()
         self._frame = None
+        self._image = None
         if not self.portal_mode:
             from PySide6.QtGui import QGuiApplication
 
@@ -217,6 +279,7 @@ class QtScreenBackend(CaptureBackend):
         if not frame.isValid():
             return
         self._frame = frame
+        self._image = None
         if self._pending_snapshot is not None:
             sid, self._pending_snapshot = self._pending_snapshot, None
             img = self._latest_rgb()
@@ -227,13 +290,21 @@ class QtScreenBackend(CaptureBackend):
         self._pending_snapshot = None
         self.errorOccurred.emit(f"Screen capture error: {message or 'unknown'}")
 
-    def _latest_rgb(self) -> Optional[np.ndarray]:
+    def _latest_image(self) -> Optional[QImage]:
+        """The latest frame as a QImage. Converting a full (maybe 5K) frame is the expensive
+        part, so it happens at most once per frame rather than on every grab."""
         if self._frame is None:
             return None
-        img = self._frame.toImage()
-        if img.isNull():
-            return None
-        return qimage_to_rgb(img)
+        if self._image is None:
+            img = self._frame.toImage()
+            if img.isNull():
+                return None
+            self._image = img
+        return self._image
+
+    def _latest_rgb(self) -> Optional[np.ndarray]:
+        img = self._latest_image()
+        return None if img is None else qimage_to_rgb(img)
 
     def request_snapshot(self, source_id: str) -> None:
         if source_id != self._source or not self._capture.isActive():
@@ -249,10 +320,8 @@ class QtScreenBackend(CaptureBackend):
         if region.source != self._source or not self._capture.isActive():
             self._start(region.source)
             return None
-        if self._frame is None:
-            return None
-        img = self._frame.toImage()
-        if img.isNull():
+        img = self._latest_image()
+        if img is None:
             return None
         part = img.copy(region.x, region.y, region.w, region.h)
         if part.isNull() or part.width() < 4 or part.height() < 4:

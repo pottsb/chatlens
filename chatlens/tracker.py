@@ -21,6 +21,10 @@ class LineTracker:
     def clear(self) -> None:
         self._seen.clear()
 
+    def forget(self, text: str) -> None:
+        """Drop a line so that the next sighting counts as new (e.g. its translation failed)."""
+        self._seen.pop(normalize(text), None)
+
     def _remember(self, key: str) -> None:
         self._seen[key] = None
         self._seen.move_to_end(key)

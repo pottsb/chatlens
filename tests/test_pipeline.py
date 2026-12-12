@@ -87,12 +87,95 @@ def test_show_english_lists_untranslated_lines(qapp):
     p.shutdown()
 
 
-def test_translation_error_is_reported_with_original(qapp):
-    p, _, _, got, errors = make_processor(["Vlad: что-то непонятное"], {})
-    p.process(np.zeros((8, 8, 3), np.uint8))
-    assert got[0].error and got[0].original == "что-то непонятное"
-    assert errors
+def test_translation_error_is_retried_then_reported_with_original(qapp):
+    from chatlens.pipeline import MAX_TRANSLATE_ATTEMPTS
+
+    p, tr, _, got, errors = make_processor(["Vlad: что-то непонятное"], {})
+    frame = np.zeros((8, 8, 3), np.uint8)
+    for _ in range(MAX_TRANSLATE_ATTEMPTS - 1):
+        p.process(frame)
+    assert got == [] and errors  # failure reported, line kept for a retry
+    p.process(frame)
+    assert len(tr.calls) == MAX_TRANSLATE_ATTEMPTS
+    assert len(got) == 1 and got[0].error and got[0].original == "что-то непонятное"
+    p.process(frame)  # given up: no more requests, error shown only once
+    assert len(tr.calls) == MAX_TRANSLATE_ATTEMPTS and len(got) == 1
     p.shutdown()
+
+
+def test_failed_line_succeeds_on_retry_and_order_is_kept(qapp):
+    lines = ["Vlad: привет", "Juan: necesito ayuda por favor", "Kim: 같이 하실래요?"]
+    table = {"привет": Translation("hi", "ru"), "같이 하실래요?": Translation("together?", "ko")}
+    p, tr, _, got, errors = make_processor(lines, table)
+    frame = np.zeros((8, 8, 3), np.uint8)
+    p.process(frame)
+    assert [e.translated for e in got] == ["hi", "together?"]
+    assert errors == ["fake: unknown"]  # one notice per batch
+    table["necesito ayuda por favor"] = Translation("I need help please", "es")  # e.g. rate limit over
+    p.process(frame)
+    assert [e.translated for e in got] == ["hi", "together?", "I need help please"]
+    assert tr.calls.count("привет") == 1  # successful lines are not re-sent
+    p.shutdown()
+
+
+def test_unexpected_translator_exception_does_not_drop_batch(qapp):
+    class Flaky:
+        name = "flaky"
+
+        def translate(self, text, target):
+            if text == "кривой":
+                raise ValueError("bad json")
+            return Translation("hello", "ru")
+
+    lines = ["A: привет", "B: кривой"]
+    p = Processor(lambda: Flaky(), ProcessorConfig(), ocr_factory=lambda _c: FakeOcr(lines))
+    got, errors = [], []
+    p.entries.connect(got.extend)
+    p.error.connect(errors.append)
+    p.process(np.zeros((8, 8, 3), np.uint8))
+    assert [e.translated for e in got] == ["hello"]
+    assert errors and "bad json" in errors[0]
+    p.shutdown()
+
+
+def test_cancel_event_stops_waiting_and_reaches_translator(qapp):
+    import threading
+    import time
+
+    class Slow:
+        name = "slow"
+        event = None
+
+        def set_cancel_event(self, event):
+            self.event = event
+
+        def translate(self, text, target):
+            self.event.wait(30)
+            raise TranslationError("cancelled")
+
+    tr = Slow()
+    p = Processor(lambda: tr, ProcessorConfig(), ocr_factory=lambda _c: FakeOcr(["A: привет"]))
+    got, errors, done = [], [], []
+    p.entries.connect(got.extend)
+    p.error.connect(errors.append)
+    p.finished.connect(lambda: done.append(1))
+    threading.Timer(0.3, p.cancel_event.set).start()
+    t0 = time.monotonic()
+    p.process(np.zeros((8, 8, 3), np.uint8))
+    assert time.monotonic() - t0 < 2
+    assert tr.event is p.cancel_event
+    assert got == [] and errors == [] and done == [1]
+    p.shutdown()
+
+
+def test_tracker_forget():
+    from chatlens.tracker import LineTracker
+
+    t = LineTracker()
+    assert not t.seen("Vlad: привет")
+    assert t.seen("Vlad: привет")
+    t.forget("Vlad:  привет")
+    assert not t.seen("Vlad: привет")
 
 
 def test_no_speaker_split(qapp):
@@ -145,6 +228,26 @@ def test_watcher_skips_unchanged_frames(qapp):
     img[40:60, 20:180] = 200
     w._tick()
     assert len(sent) == 2
+    w.stop()
+
+
+def test_watcher_missing_frame_message_depends_on_backend(qapp):
+    from chatlens.capture import ImageBackend
+
+    backend = ImageBackend(np.zeros((10, 10, 3), np.uint8))
+    backend.grab = lambda _r: None
+    w = Watcher(backend, 200)
+    msgs = []
+    w.status.connect(msgs.append)
+    w.start(Region("image", "image", 0, 0, 10, 10))
+    for _ in range(3):
+        w._tick()
+    assert msgs and "select the region again" in msgs[-1] and "share dialog" not in msgs[-1]
+    backend.portal_mode = True
+    w._missing = 0
+    for _ in range(3):
+        w._tick()
+    assert "share dialog" in msgs[-1]
     w.stop()
 
 

@@ -231,12 +231,42 @@ def test_models_dialog_downloads_selected(qapp, tmp_path):
     assert _wait_for(lambda: dlg.list.count() == 3, 5000)
     items = {dlg.list.item(i).text(): dlg.list.item(i) for i in range(3)}
     assert items["Japanese  — installed"].checkState() == _Qt.CheckState.Checked
-    assert items["Russian"].checkState() == _Qt.CheckState.Checked  # common language preselected
+    assert items["Russian"].checkState() == _Qt.CheckState.Unchecked  # nothing pre-ticked (~150 MB each)
     assert items["Swedish"].checkState() == _Qt.CheckState.Unchecked
+    assert "Nothing selected" in dlg.summary.text()
+    assert dlg.info.textFormat() == _Qt.TextFormat.PlainText and dlg.status.textFormat() == _Qt.TextFormat.PlainText
+    items["Russian"].setCheckState(_Qt.CheckState.Checked)
+    assert "1 selected" in dlg.summary.text() and "approx. 150 MB" in dlg.summary.text()
     dlg.download_btn.click()
     assert _wait_for(lambda: "Done" in dlg.status.text(), 5000), dlg.status.text()
     assert store.installed == {"ja", "ru"}
     dlg.reject()
+
+
+def test_models_dialog_reject_does_not_block_and_closes_after_cancel(qapp, tmp_path):
+    import threading
+    import time
+
+    from chatlens.ui.models_dialog import ModelsDialog
+
+    release = threading.Event()
+
+    class Index:
+        def packages(self):
+            release.wait(10)
+            return {}
+
+    store = type("Store", (), {"index": Index()})()
+    dlg = ModelsDialog(store, "en")
+    dlg.show()
+    finished = []
+    dlg.finished.connect(finished.append)
+    t0 = time.monotonic()
+    dlg.reject()
+    assert time.monotonic() - t0 < 1.0  # GUI not blocked
+    assert finished == [] and "Cancelling" in dlg.status.text() and not dlg.close_btn.isEnabled()
+    release.set()
+    assert _wait_for(lambda: finished, 5000)
 
 
 def test_offline_is_default_and_shows_models_button(qapp):
@@ -247,6 +277,50 @@ def test_offline_is_default_and_shows_models_button(qapp):
     assert not w.models_btn.isHidden()
     w.service_combo.setCurrentIndex(w.service_combo.findData("deepl"))
     assert w.models_btn.isHidden()
+    assert not w.deepl_key.isHidden() and w.gcloud_key.isHidden() and w.libre_url.isHidden()
+    assert w._service_form.labelForField(w.libre_key).isHidden()
+    w.service_combo.setCurrentIndex(w.service_combo.findData("libre"))
+    assert w.deepl_key.isHidden() and not w.libre_url.isHidden() and not w.libre_key.isHidden()
+
+
+def test_control_window_buttons_are_not_clipped(qapp):
+    from PySide6.QtCore import QPoint as _P
+    from PySide6.QtWidgets import QApplication, QPushButton
+
+    from chatlens.ui.main_window import MainWindow
+
+    w = MainWindow(Settings())
+    w.show()
+    QApplication.processEvents()
+    assert w.width() <= 520
+    viewport = w._scroll.viewport()
+    buttons = [b for b in w.findChildren(QPushButton) if b.isVisibleTo(w)]
+    assert buttons
+    for b in buttons:
+        left = b.mapTo(viewport, _P(0, 0)).x()
+        assert left >= 0 and left + b.width() <= viewport.width(), (b.text(), left, b.width(), viewport.width())
+    assert w._scroll.horizontalScrollBar().maximum() == 0  # no horizontal scrolling needed
+    assert w.region_label.textFormat() == Qt.TextFormat.PlainText
+
+
+def test_auto_start_checkbox(qapp):
+    from chatlens.ui.main_window import MainWindow
+
+    w = MainWindow(Settings(auto_start=True))
+    assert w.auto_start.isChecked()
+    got = []
+    w.settingChanged.connect(lambda n, v: got.append((n, v)))
+    w.auto_start.setChecked(False)
+    assert got == [("auto_start", False)]
+    w.load_settings(Settings(auto_start=True))
+    assert w.auto_start.isChecked() and got == [("auto_start", False)]
+    assert w.min_conf.toolTip()
+
+
+def test_selector_hint_mentions_enter_only_with_previous_region(qapp):
+    img = QImage(400, 300, QImage.Format.Format_RGB888)
+    assert "Enter" not in RegionSelector(img).hint_text()
+    assert "Enter: keep previous region" in RegionSelector(img, QRect(10, 10, 50, 50)).hint_text()
 
 
 def test_preview_does_not_grow_with_each_frame(qapp):
@@ -297,3 +371,89 @@ def test_ignore_box_saves_after_typing(qapp):
     w.ignore_edit.setPlainText("Welcome to the server\n\n  gg  ")
     assert _wait_for(lambda: got, 3000)
     assert got[-1] == ("ignore_phrases", ["Welcome to the server", "gg"])
+
+
+def _scroll_up(tw):
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.processEvents()
+    sb = tw.view.verticalScrollBar()
+    assert sb.maximum() > 200
+    sb.setValue(sb.maximum() // 2)
+    return sb
+
+
+def test_translation_window_trims_without_jumping_when_scrolled_up(qapp):
+    tw = TranslationWindow(font_size=12, show_original=False, max_entries=60)
+    tw.resize(400, 300)
+    tw.show()
+    tw.add_entries([ChatEntry(f"o{i}", f"line {i}") for i in range(60)])
+    sb = _scroll_up(tw)
+    doc = tw.view.document()
+    # the entry at the top of the view before the trim
+    top_before = tw.entry_at(QPoint(10, 10)).translated
+    tw.add_entries([ChatEntry("o60", "line 60"), ChatEntry("o61", "line 61")])
+    assert len(tw.entries()) == 60 and doc.blockCount() == 60
+    assert tw.entries()[0].translated == "line 2" and doc.firstBlock().text().endswith("line 2")
+    assert doc.lastBlock().text().endswith("line 61")
+    assert tw.entry_at(QPoint(10, 10)).translated == top_before  # view didn't move
+    assert sb.value() < sb.maximum() - 4
+    assert tw.new_btn.isVisible()
+    tw.new_btn.click()
+    assert sb.value() == sb.maximum() and not tw.new_btn.isVisible()
+    # every block still maps to its entry
+    block = doc.findBlockByNumber(10)
+    pos = tw.view.cursorRect(QTextCursor(block)).center()
+    assert tw.entry_at(pos) is tw.entries()[10]
+
+
+def test_translation_window_follows_bottom(qapp):
+    tw = TranslationWindow(font_size=12, max_entries=50)
+    tw.resize(400, 300)
+    tw.show()
+    tw.add_entries([ChatEntry(f"o{i}", f"line {i}") for i in range(80)])
+    sb = tw.view.verticalScrollBar()
+    tw.add_entries([ChatEntry("x", "newest")])
+    assert sb.value() == sb.maximum() and not tw.new_btn.isVisible()
+    assert tw.view.document().blockCount() == 50
+
+
+def test_translation_window_notice(qapp):
+    tw = TranslationWindow()
+    tw.show()
+    assert tw.notice.isHidden()
+    tw.set_notice("<b>DeepL</b> quota exceeded", "error")
+    assert not tw.notice.isHidden() and tw.notice.text() == "<b>DeepL</b> quota exceeded"
+    assert tw.notice.textFormat() == Qt.TextFormat.PlainText and tw.notice.property("kind") == "error"
+    tw.notice.setText("sentinel")
+    tw.set_notice("<b>DeepL</b> quota exceeded", "error")  # same text: no-op
+    assert tw.notice.text() == "sentinel"
+    tw.set_notice("Downloading model…")
+    assert tw.notice.property("kind") == "info" and tw.notice.text() == "Downloading model…"
+    tw.set_notice("")
+    assert tw.notice.isHidden()
+
+
+def test_translation_window_shortcuts_and_copy(qapp):
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtWidgets import QApplication
+
+    tw = TranslationWindow(font_size=14)
+    tw.show()
+    tw.activateWindow()
+    QApplication.processEvents()
+    changes = []
+    tw.settingsChanged.connect(changes.append)
+    QTest.keyClick(tw.view, Qt.Key.Key_Equal, Qt.KeyboardModifier.ControlModifier)
+    assert tw.font_size == 15
+    QTest.keyClick(tw.view, Qt.Key.Key_Minus, Qt.KeyboardModifier.ControlModifier)
+    assert tw.font_size == 14
+    QTest.keyClick(tw.view, Qt.Key.Key_P, Qt.KeyboardModifier.ControlModifier)
+    assert tw.top_btn.isChecked()
+    assert "Ctrl+P" in tw.top_btn.toolTip() and "Ctrl+L" in tw.clear_btn.toolTip()
+    e = ChatEntry("привет", "hello", "Vlad:", "ru")
+    assert TranslationWindow.entry_text(e) == "Vlad: hello (привет)"
+    tw.copy_entry(e)
+    assert QGuiApplication.clipboard().text() == "Vlad: hello (привет)"
+    assert TranslationWindow.entry_text(ChatEntry("gg wp")) == "gg wp"
+    assert not hasattr(TranslationWindow, "closed")

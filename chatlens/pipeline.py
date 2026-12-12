@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -18,6 +20,12 @@ from chatlens.tracker import LineTracker
 from chatlens.translate import TranslationError, same_language
 
 log = logging.getLogger(__name__)
+
+MAX_TRANSLATE_ATTEMPTS = 3  # a line whose translation fails is retried on later frames this many times in total
+
+
+class _Cancelled(Exception):
+    """Raised inside the processor when the app is quitting."""
 
 
 @dataclass
@@ -76,7 +84,10 @@ class Processor(QObject):
         self._ocr = None
         self.config = config
         self.tracker = LineTracker()
+        self._failures: dict[str, int] = {}  # normalize()d line -> failed translation attempts
         self._pool: Optional[ThreadPoolExecutor] = None
+        # Set from the GUI thread (thread-safe) when quitting: stops waits and aborts downloads.
+        self.cancel_event = threading.Event()
 
     @staticmethod
     def _default_ocr(cfg: ProcessorConfig):
@@ -98,30 +109,41 @@ class Processor(QObject):
                 self._ocr.reset()
         if old.target_lang != cfg.target_lang:
             self.tracker.clear()
+            self._failures.clear()
 
     @Slot()
     def reset_translator(self) -> None:
         self._translator = None
+        self._failures.clear()
 
     @Slot()
     def reset_region(self) -> None:
         self.tracker.clear()
+        self._failures.clear()
         if self._ocr is not None and hasattr(self._ocr, "reset"):
             self._ocr.reset()
 
     @Slot()
     def shutdown(self) -> None:
-        if self._pool is not None:
-            self._pool.shutdown(wait=False, cancel_futures=True)
-            self._pool = None
+        """Cancel everything. Safe to call from any thread once the worker loop has stopped."""
+        self.cancel_event.set()
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     @Slot(object)
     def process(self, frame: np.ndarray) -> None:
         try:
+            if self.cancel_event.is_set():
+                return
             out = self._process(frame)
             if out:
                 self.entries.emit(out)
+        except _Cancelled:
+            log.debug("processing cancelled")
         except Exception as exc:  # never let the worker die
+            if self.cancel_event.is_set():
+                return
             log.exception("processing failed")
             self.error.emit(f"Processing failed: {exc}")
         finally:
@@ -132,9 +154,13 @@ class Processor(QObject):
         if self._ocr is None:
             self.status.emit("Loading OCR models (first run downloads them)…")
             self._ocr = self._ocr_factory(self.config)
-            self.status.emit("Watching")
+            self.status.emit("OCR models loaded")
+        if self.cancel_event.is_set():
+            raise _Cancelled
         if self._translator is None:
             self._translator = self._translator_factory()
+            if hasattr(self._translator, "set_cancel_event"):
+                self._translator.set_cancel_event(self.cancel_event)
             if hasattr(self._translator, "set_status_callback"):
                 self._translator.set_status_callback(self.status.emit)
             if self._pool is not None:  # service changed: its parallelism may differ
@@ -151,6 +177,8 @@ class Processor(QObject):
             self.error.emit(str(exc))
             return []
         lines = self._ocr.recognize(frame)
+        if self.cancel_event.is_set():
+            raise _Cancelled
         fresh = [ln.text for ln in lines if not self.tracker.seen(ln.text)]
         if not fresh:
             return []
@@ -174,18 +202,28 @@ class Processor(QObject):
             fut = None
             if verdict is not Verdict.ENGLISH:
                 fut = self._pool.submit(self._translator.translate, msg, cfg.target_lang)
-            jobs.append((prefix, msg, verdict, fut))
+            jobs.append((text, prefix, msg, verdict, fut))
 
         out: list[ChatEntry] = []
-        for prefix, msg, verdict, fut in jobs:  # keep on-screen order
+        errors: list[str] = []
+        for text, prefix, msg, verdict, fut in jobs:  # keep on-screen order
             entry = ChatEntry(original=msg, prefix=prefix, needs_translation=verdict is not Verdict.ENGLISH)
             if fut is not None:
                 try:
-                    tr = fut.result()
-                except TranslationError as exc:
-                    entry.error = str(exc)
-                    self.error.emit(str(exc))
+                    tr = self._result(fut)
+                except _Cancelled:
+                    raise
+                except Exception as exc:
+                    if not isinstance(exc, TranslationError):
+                        log.exception("translation failed")
+                    message = str(exc) if isinstance(exc, TranslationError) else f"Translation failed: {exc}"
+                    if message not in errors:
+                        errors.append(message)
+                    if not self._note_failure(text):
+                        continue  # retried when the line is seen again
+                    entry.error = message
                 else:
+                    self._failures.pop(normalize(text), None)
                     entry.source_lang = tr.source_lang
                     if same_language(tr.source_lang, cfg.target_lang) or normalize(tr.text) == normalize(msg):
                         entry.needs_translation = False
@@ -193,7 +231,32 @@ class Processor(QObject):
                         entry.translated = tr.text
             if entry.needs_translation or cfg.show_english:
                 out.append(entry)
+        for message in errors:  # once per batch, not once per line
+            self.error.emit(message)
         return out
+
+    def _result(self, fut: Future):
+        """fut.result(), but give up promptly when the app is quitting."""
+        while True:
+            done, _ = wait_futures([fut], timeout=0.2)
+            if self.cancel_event.is_set():  # also when a cancelled download made it fail
+                fut.cancel()
+                raise _Cancelled
+            if done:
+                return fut.result()
+
+    def _note_failure(self, text: str) -> bool:
+        """Record a failed translation. True when the line has used up its attempts (show the error)."""
+        key = normalize(text)
+        attempts = self._failures.get(key, 0) + 1
+        if attempts >= MAX_TRANSLATE_ATTEMPTS:
+            self._failures.pop(key, None)
+            return True
+        if len(self._failures) > 1000:
+            self._failures.clear()
+        self._failures[key] = attempts
+        self.tracker.forget(text)
+        return False
 
 
 class Watcher(QObject):
@@ -252,7 +315,11 @@ class Watcher(QObject):
         if frame is None:
             self._missing += 1
             if self._missing in (3, 30):
-                self.status.emit("Waiting for screen capture… (on Wayland, choose a screen in the share dialog)")
+                if getattr(self.backend, "portal_mode", False):
+                    self.status.emit("Waiting for screen capture… (choose the screen with the game in the share dialog)")
+                else:
+                    self.status.emit("The captured screen is not available (monitor disconnected or changed?); "
+                                     "select the region again")
             return
         if self._missing >= 3:
             self.status.emit("Watching")

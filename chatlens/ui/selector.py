@@ -108,7 +108,7 @@ class RegionSelector(QWidget):
             p.setPen(QColor(255, 255, 255))
             p.drawText(QRect(sel.left() + 6, max(0, sel.top() - 24), 114, 22), Qt.AlignmentFlag.AlignVCenter, label)
 
-        hint = "Drag over the chat area.  Release to confirm · Esc to cancel"
+        hint = self.hint_text()
         p.setFont(QFont(self.font().family(), 13))
         metrics = p.fontMetrics()
         box = QRect(0, 0, metrics.horizontalAdvance(hint) + 32, metrics.height() + 16)
@@ -141,6 +141,12 @@ class RegionSelector(QWidget):
             self.update()
             return
         self._accept(sel)
+
+    def hint_text(self) -> str:
+        hint = "Drag over the chat area.  Release to confirm · Esc to cancel"
+        if self._initial is not None:
+            hint += " · Enter: keep previous region"
+        return hint
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:

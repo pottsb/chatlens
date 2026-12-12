@@ -1,6 +1,6 @@
 @echo off
-rem Start ChatLens on Windows. Creates .venv and installs dependencies on first run.
-rem To force a reinstall, run: start.bat --reinstall
+rem Start ChatLens on Windows. Creates .venv and installs dependencies on first run,
+rem and reinstalls when pyproject.toml changes. To force a reinstall: start.bat --reinstall
 rem Other arguments are passed to chatlens (e.g. start.bat --debug, start.bat --reset).
 setlocal EnableExtensions
 cd /d "%~dp0"
@@ -28,6 +28,11 @@ if not exist "%VPY%" (
     )
     echo Creating virtual environment in %VENV% ...
     call %%PY%% -m venv "%VENV%" || goto :fail
+)
+
+rem Reinstall when pyproject.toml is newer than the marker (same rule as start.sh).
+if exist "%MARKER%" (
+    "%VPY%" -c "import os, sys; sys.exit(os.path.getmtime('pyproject.toml') > os.path.getmtime(sys.argv[1]))" "%MARKER%" || del "%MARKER%"
 )
 
 if not exist "%MARKER%" (

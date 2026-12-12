@@ -25,6 +25,7 @@ def make_index(tmp_path, data=INDEX):
     session = MagicMock()
     resp = MagicMock()
     resp.json.return_value = data
+    resp.url, resp.history = lt.INDEX_URL, []
     session.get.return_value = resp
     return lt.ModelIndex(tmp_path, session), session
 
@@ -77,9 +78,10 @@ def _zip_bytes(files: dict) -> bytes:
     return buf.getvalue()
 
 
-def _store_serving(tmp_path, payload: bytes):
+def _store_serving(tmp_path, payload: bytes, url="https://example.invalid/x.argosmodel", history=()):
     store = lt.ModelStore(tmp_path / "models", session=MagicMock())
     resp = MagicMock()
+    resp.url, resp.history = url, list(history)
     resp.headers = {"Content-Length": str(len(payload))}
     resp.iter_content.return_value = [payload[i:i + 1000] for i in range(0, len(payload), 1000)]
     resp.__enter__ = lambda self: self
@@ -153,8 +155,9 @@ class _FakeStore:
         self.index, _ = make_index(tmp_path)
         self.loaded = []
 
-    def model(self, pkg, status=None):
+    def model(self, pkg, status=None, cancelled=None):
         self.loaded.append(pkg.key)
+        self.cancelled = cancelled
         return _FakeModel({"ru_en": lambda t: "hello all", "en_de": lambda t: "hallo alle"}[pkg.key])
 
 
@@ -221,3 +224,240 @@ def test_real_language_detector():
     assert det.detect("Ok Vlad привет") == "ru"  # judged by the non-Latin part
     assert det.detect("よろしくお願いします") == "ja"
     assert det.detect("같이 하실래요?") == "ko"
+
+
+# --- index hardening -------------------------------------------------------------------------
+
+def _entry(f, t, url="https://example.invalid/m.argosmodel"):
+    return {"from_code": f, "to_code": t, "package_version": "1", "links": [url]}
+
+
+def test_index_drops_unsafe_codes_and_urls(tmp_path):
+    data = [_entry("ru", "en"), _entry("../..", "en"), _entry("en", "/etc"), _entry("en", "..\\x"),
+            _entry("EN", "de"), _entry("en", "fr", "http://example.invalid/m"), _entry(["x"], "en"),
+            _entry("zt", "en")]
+    idx, _ = make_index(tmp_path, data)
+    assert set(idx.packages()) == {("ru", "en"), ("zt", "en")}
+
+
+def test_install_refuses_dest_outside_root(tmp_path):
+    store = _store_serving(tmp_path, b"")
+    for code in ("../..", str(tmp_path / "abs")):
+        evil = lt.Package(code, "x", "a", "b", "1", "https://example.invalid/x")
+        with pytest.raises(TranslationError, match="outside"):
+            store.install(evil)
+    store.session.get.assert_not_called()
+
+
+def test_corrupt_index_cache_is_replaced(tmp_path):
+    (tmp_path / "index.json").write_text('[{"from_code": "ru", "to', encoding="utf-8")  # truncated, fresh
+    idx, session = make_index(tmp_path)
+    assert ("ru", "en") in idx.packages()
+    session.get.assert_called_once()
+    assert json.loads((tmp_path / "index.json").read_text(encoding="utf-8")) == INDEX
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_corrupt_index_cache_offline_raises_translation_error(tmp_path):
+    import requests
+
+    (tmp_path / "index.json").write_text("{not json", encoding="utf-8")
+    session = MagicMock()
+    session.get.side_effect = requests.ConnectionError("no network")
+    with pytest.raises(TranslationError, match="corrupt"):
+        lt.ModelIndex(tmp_path, session).packages()
+    assert not (tmp_path / "index.json").exists()
+
+
+def test_index_write_failure_keeps_old_cache(tmp_path, monkeypatch):
+    idx, _ = make_index(tmp_path)
+    idx.packages()
+    good = (tmp_path / "index.json").read_text(encoding="utf-8")
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lt.os, "replace", boom)
+    with pytest.raises(OSError):
+        idx._fetch(tmp_path / "index.json")
+    assert (tmp_path / "index.json").read_text(encoding="utf-8") == good
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+# --- download limits ---------------------------------------------------------------------------
+
+GOOD_ZIP = {"p/model/model.bin": b"x", "p/sentencepiece.model": b"y"}
+
+
+def test_download_rejects_http_and_redirect_to_http(tmp_path):
+    store = _store_serving(tmp_path, _zip_bytes(GOOD_ZIP))
+    with pytest.raises(TranslationError, match="non-https"):
+        store.install(lt.Package("ru", "en", "R", "E", "1", "http://example.invalid/x"))
+    store.session.get.assert_not_called()
+    hop = MagicMock(url="http://mirror.invalid/x")
+    store = _store_serving(tmp_path / "b", _zip_bytes(GOOD_ZIP), url="https://cdn.invalid/x", history=[hop])
+    with pytest.raises(TranslationError, match="non-https"):
+        store.install(PKG)
+    store = _store_serving(tmp_path / "c", _zip_bytes(GOOD_ZIP), url="http://cdn.invalid/x")
+    with pytest.raises(TranslationError, match="non-https"):
+        store.install(PKG)
+    assert not store.is_installed(PKG)
+
+
+def test_download_uses_short_timeouts(tmp_path):
+    store = _store_serving(tmp_path, _zip_bytes(GOOD_ZIP))
+    store.install(PKG)
+    assert store.session.get.call_args.kwargs["timeout"] == (10, 30)
+
+
+def test_download_size_cap(tmp_path, monkeypatch):
+    payload = _zip_bytes({"p/model/model.bin": b"x" * 5000, "p/sentencepiece.model": b"y"})
+    monkeypatch.setattr(lt, "MAX_DOWNLOAD_BYTES", 2000)
+    store = _store_serving(tmp_path, payload)  # Content-Length too big
+    with pytest.raises(TranslationError, match="larger"):
+        store.install(PKG)
+    store = _store_serving(tmp_path / "b", payload)
+    store.session.get.return_value.headers = {}  # no Content-Length: counted while streaming
+    with pytest.raises(TranslationError, match="larger"):
+        store.install(PKG)
+    assert not store.is_installed(PKG)
+
+
+def test_archive_unpacked_size_and_member_caps(tmp_path, monkeypatch):
+    payload = _zip_bytes({"p/model/model.bin": b"\0" * 10000, "p/sentencepiece.model": b"y"})
+    monkeypatch.setattr(lt, "MAX_UNPACKED_BYTES", 5000)
+    with pytest.raises(TranslationError, match="unpacks"):
+        _store_serving(tmp_path, payload).install(PKG)
+    monkeypatch.setattr(lt, "MAX_UNPACKED_BYTES", 10 ** 9)
+    monkeypatch.setattr(lt, "MAX_ARCHIVE_MEMBERS", 1)
+    with pytest.raises(TranslationError, match="files"):
+        _store_serving(tmp_path / "b", payload).install(PKG)
+
+
+# --- loaded-model LRU, backoff, cancellation ---------------------------------------------------
+
+class _CountingModel:
+    instances = []
+
+    def __init__(self, path, from_code, to_code, threads):
+        self.key = f"{from_code}_{to_code}"
+        self.unloaded = False
+        _CountingModel.instances.append(self)
+
+    def unload(self):
+        self.unloaded = True
+
+
+def _installed_store(tmp_path, monkeypatch, pkgs):
+    monkeypatch.setattr(lt, "_Model", _CountingModel)
+    _CountingModel.instances = []
+    store = lt.ModelStore(tmp_path, session=MagicMock())
+    for p in pkgs:
+        d = store.installed_path(p)
+        (d / "model").mkdir(parents=True)
+        (d / "model" / "model.bin").write_bytes(b"x")
+        (d / "sentencepiece.model").write_bytes(b"y")
+    return store
+
+
+def test_loaded_models_are_lru_capped(tmp_path, monkeypatch):
+    pkgs = [lt.Package(c, "en", c, "English", "1", "https://example.invalid/x") for c in ("ru", "de", "fr")]
+    store = _installed_store(tmp_path, monkeypatch, pkgs)
+    store.max_loaded = 2
+    ru, de, fr = pkgs
+    m_ru = store.model(ru)
+    store.model(de)
+    assert store.model(ru) is m_ru  # hit: ru becomes most recent
+    m_fr = store.model(fr)  # evicts de
+    assert list(store._loaded) == ["ru_en", "fr_en"]
+    assert [m.key for m in _CountingModel.instances if m.unloaded] == ["de_en"]
+    assert store.model(fr) is m_fr
+    store.model(de)  # reloaded, evicts ru
+    assert len(_CountingModel.instances) == 4 and list(store._loaded) == ["fr_en", "de_en"]
+    assert lt.ModelStore(tmp_path / "x", session=MagicMock()).max_loaded == lt.MAX_LOADED_MODELS
+
+
+def test_real_model_unload_skips_busy_model():
+    m = lt._Model.__new__(lt._Model)
+    import threading
+
+    m.lock, m.unloaded, m.translator = threading.Lock(), False, MagicMock()
+    m.lock.acquire()
+    m.unload()  # busy: left alone, refcount frees it later
+    m.translator.unload_model.assert_not_called()
+    m.lock.release()
+    m.unload()
+    m.translator.unload_model.assert_called_once()
+    assert m.unloaded
+
+
+def test_failed_download_backs_off(tmp_path, monkeypatch):
+    import requests
+
+    clock = [1000.0]
+    monkeypatch.setattr(lt.time, "monotonic", lambda: clock[0])
+    store = lt.ModelStore(tmp_path, session=MagicMock())
+    store.session.get.side_effect = requests.ConnectionError("down")
+    with pytest.raises(TranslationError, match="failed: down"):
+        store.model(PKG)
+    assert store.session.get.call_count == 1
+    with pytest.raises(TranslationError, match="recently"):
+        store.model(PKG)
+    assert store.session.get.call_count == 1  # no new download attempt
+    clock[0] += lt.FAIL_BACKOFF_START + 1
+    with pytest.raises(TranslationError, match="failed: down"):
+        store.model(PKG)
+    assert store.session.get.call_count == 2
+    assert store._failures[PKG.key][1] == lt.FAIL_BACKOFF_START * 2  # doubled
+    clock[0] += lt.FAIL_BACKOFF_START + 1  # not long enough now
+    with pytest.raises(TranslationError, match="recently"):
+        store.model(PKG)
+    for _ in range(10):
+        clock[0] += lt.FAIL_BACKOFF_MAX + 1
+        with pytest.raises(TranslationError):
+            store.model(PKG)
+    assert store._failures[PKG.key][1] == lt.FAIL_BACKOFF_MAX
+    # a manual install (models dialog) isn't blocked by the backoff
+    with pytest.raises(TranslationError, match="failed: down"):
+        store.install(PKG)
+
+
+def test_cancelled_download_does_not_back_off(tmp_path):
+    store = _store_serving(tmp_path, _zip_bytes(GOOD_ZIP))
+    with pytest.raises(TranslationError, match="^offline: download cancelled$"):
+        store.model(PKG, cancelled=lambda: True)
+    assert PKG.key not in store._failures
+    store.install(PKG)  # works right away
+    assert store.is_installed(PKG)
+
+
+def test_local_translator_passes_cancel_event(tmp_path):
+    import threading
+
+    from chatlens.translate import CachedTranslator
+
+    store = _FakeStore(tmp_path)
+    tr = lt.LocalTranslator(store)
+    tr._detector = _FakeDetector("ru")
+    ev = threading.Event()
+    CachedTranslator(tr).set_cancel_event(ev)
+    assert tr.cancel_event is ev
+    tr.translate("привет", "en")
+    assert store.cancelled() is False
+    ev.set()
+    assert store.cancelled() is True
+    tr.cancel_event = None
+    tr.translate("привет всем", "en")
+    assert store.cancelled() is False
+
+
+def test_cancel_event_stops_real_download(tmp_path):
+    store = _store_serving(tmp_path, _zip_bytes(GOOD_ZIP))
+    store.index, _ = make_index(tmp_path / "idx")
+    tr = lt.LocalTranslator(store)
+    tr._detector = _FakeDetector("ru")
+    tr.cancel_event = __import__("threading").Event()
+    tr.cancel_event.set()
+    with pytest.raises(TranslationError, match="download cancelled"):
+        tr.translate("привет", "en")
+    assert not store.is_installed(store.index.route("ru", "en")[0])

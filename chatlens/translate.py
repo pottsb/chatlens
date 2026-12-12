@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlsplit
 
 import requests
+
+from chatlens import __version__
 
 log = logging.getLogger(__name__)
 
 TIMEOUT = 10
+USER_AGENT = f"ChatLens/{__version__}"
+
+# "https://host/path?key=secret" -> "https://host/path" in error messages; requests also
+# reports bare paths ("Max retries exceeded with url: /v2?key=secret").
+_URL_QUERY = re.compile(r"((?:https?://|/)[^\s'\"?#]*)\?[^\s'\")]*")
 
 # Display name -> ISO code, offered as targets in the UI.
 TARGET_LANGUAGES = {
@@ -53,7 +62,18 @@ class Translator:
 
     def __init__(self) -> None:
         self.session = requests.Session()
-        self.session.headers["User-Agent"] = "ChatLens/0.1"
+        self.session.headers["User-Agent"] = USER_AGENT
+
+    def _secrets(self) -> list[str]:
+        """Values that must never appear in error text (API keys etc.)."""
+        key = getattr(self, "api_key", "")
+        return [key] if isinstance(key, str) and key else []
+
+    def _scrub(self, text: str) -> str:
+        text = _URL_QUERY.sub(r"\1", text)
+        for secret in self._secrets():
+            text = text.replace(secret, "***")
+        return text
 
     def translate(self, text: str, target: str) -> Translation:  # pragma: no cover - interface
         raise NotImplementedError
@@ -65,7 +85,7 @@ class Translator:
             try:
                 resp = self.session.request(method, url, timeout=TIMEOUT, **kwargs)
             except requests.RequestException as exc:
-                raise TranslationError(f"{self.name}: {exc}") from exc
+                raise TranslationError(self._scrub(f"{self.name}: {exc}")) from None
             retryable = resp.status_code == 429 or resp.status_code >= 500
             if not retryable or attempt >= len(self.retry_delays):
                 return resp
@@ -78,7 +98,7 @@ class Translator:
         if resp.status_code in (401, 403):
             raise TranslationError(f"{self.name}: authentication failed (HTTP {resp.status_code}); check the API key")
         if resp.status_code >= 400:
-            raise TranslationError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:200]}")
+            raise TranslationError(self._scrub(f"{self.name}: HTTP {resp.status_code}: {resp.text[:200]}"))
 
 
 class GoogleFreeTranslator(Translator):
@@ -122,7 +142,8 @@ class GoogleCloudTranslator(Translator):
         self.api_key = api_key
 
     def translate(self, text: str, target: str) -> Translation:
-        resp = self._send("POST", self.URL, params={"key": self.api_key},
+        # Key in a header, not the query string, so it can't end up in exception text / logs.
+        resp = self._send("POST", self.URL, headers={"X-Goog-Api-Key": self.api_key},
                           json={"q": text, "target": target, "format": "text"})
         self._check(resp)
         try:
@@ -171,6 +192,12 @@ class LibreTranslator(Translator):
         super().__init__()
         if not url:
             raise TranslationError("libre: no server URL set")
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise TranslationError(f"libre: invalid server URL {url!r}")
+        if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise TranslationError("libre: the server URL must use https:// (plain http:// is only allowed for "
+                                   "localhost) so your API key and chat aren't sent unencrypted")
         self.url = url.rstrip("/") + "/translate"
         self.api_key = api_key
 
@@ -210,6 +237,11 @@ class CachedTranslator:
         """Let translators that download things (offline models) report progress."""
         if hasattr(self.inner, "status_callback"):
             self.inner.status_callback = fn
+
+    def set_cancel_event(self, event: threading.Event) -> None:
+        """Let translators with long-running work (model downloads) notice a cancel request."""
+        if hasattr(self.inner, "cancel_event"):
+            self.inner.cancel_event = event
 
     def translate(self, text: str, target: str) -> Translation:
         key = (text, target)

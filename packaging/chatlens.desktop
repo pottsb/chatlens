@@ -1,3 +1,6 @@
+# Template only. "Exec=chatlens" works when chatlens is on PATH (e.g. pipx/uv tool install).
+# For a git checkout that runs from its own .venv, use packaging/install-desktop-entry.sh,
+# which writes ~/.local/share/applications/chatlens.desktop pointing at this repo's start.sh.
 [Desktop Entry]
 Type=Application
 Name=ChatLens
@@ -6,3 +9,4 @@ Exec=chatlens
 Icon=accessories-dictionary
 Terminal=false
 Categories=Utility;Game;
+StartupWMClass=chatlens

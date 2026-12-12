@@ -54,10 +54,11 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()  # the settings are tall; keep them usable on small/scaled screens
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Content is laid out to fit ~460 px; horizontal scrolling is only a fallback (huge fonts etc.).
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setWidget(central)
         self.setCentralWidget(scroll)
-        self.resize(440, 820)
+        self._scroll = scroll
 
         # ---- capture -----------------------------------------------------
         cap = QGroupBox("Chat region")
@@ -72,8 +73,10 @@ class MainWindow(QMainWindow):
         self.start_btn.setCheckable(True)
         self.start_btn.setEnabled(False)
         self.region_label = QLabel("No region selected")
+        self.region_label.setTextFormat(Qt.TextFormat.PlainText)
         self.region_label.setWordWrap(True)
         self.preview = QLabel("Preview appears here while watching")
+        self.preview.setTextFormat(Qt.TextFormat.PlainText)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         # Fixed height and an "Ignored" size policy: the label must never ask the layout for room
         # to fit its pixmap, or each frame (scaled to the label's size) would enlarge it a bit more.
@@ -89,6 +92,9 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.start_btn, 2, 2)
         grid.addWidget(self.region_label, 3, 0, 1, 3)
         grid.addWidget(self.preview, 4, 0, 1, 3)
+        self.auto_start = QCheckBox("Start watching when ChatLens opens")
+        self.auto_start.setToolTip("Begin watching the saved chat region right away on startup")
+        grid.addWidget(self.auto_start, 5, 0, 1, 3)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(2, 1)
         root.addWidget(cap)
@@ -116,27 +122,33 @@ class MainWindow(QMainWindow):
         self.libre_key.setPlaceholderText("optional")
         self.models_btn = QPushButton("Download languages for offline use…")
         self.models_btn.setToolTip("Fetch translation models now so a match isn't interrupted by a download")
-        self.split_speaker = QCheckBox("Keep player names / [Team] tags untranslated")
-        self.show_english = QCheckBox("Also list lines that are already in the target language")
+        self.split_speaker = QCheckBox("Keep player names untranslated")
+        self.split_speaker.setToolTip("Player names and tags like [Team] in front of a message are shown as-is; "
+                                      "only the message itself is translated")
+        self.show_english = QCheckBox("Also list lines needing no translation")
+        self.show_english.setToolTip("Also show lines that are already in the target language")
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
         form.addRow("Translate into", self.target_combo)
         form.addRow("Service", self.service_combo)
         form.addRow("", self.models_btn)
         form.addRow("DeepL key", self.deepl_key)
-        form.addRow("Google Cloud key", self.gcloud_key)
+        form.addRow("Cloud key", self.gcloud_key)
         form.addRow("Libre URL", self.libre_url)
         form.addRow("Libre key", self.libre_key)
         form.addRow(self.split_speaker)
         form.addRow(self.show_english)
+        self._service_form = form
         root.addWidget(tr)
 
         # ---- ignoring menus / UI text -------------------------------------
         ign = QGroupBox("Ignore")
         ign_layout = QVBoxLayout(ign)
-        self.chat_only = QCheckBox("Only translate chat lines (with a player name, like “Name: message”)")
-        self.chat_only.setToolTip("Skips menus, the start menu, tooltips and other UI text that has no speaker")
+        self.chat_only = QCheckBox("Only translate chat lines")
+        self.chat_only.setToolTip("Only lines with a player name, like “Name: message”. Skips menus, the start "
+                                  "menu, tooltips and other UI text that has no speaker")
         ign_layout.addWidget(self.chat_only)
-        ign_layout.addWidget(QLabel("Never translate these lines (one per line; or right-click a line in the "
-                                    "translation window → Ignore):"))
+        ign_layout.addWidget(self._wrapped_label("Never translate these lines (one per line; or right-click a "
+                                                 "line in the translation window → Ignore):"))
         self.ignore_edit = QPlainTextEdit()
         self.ignore_edit.setPlaceholderText("e.g. Welcome to the server!")
         self.ignore_edit.setFixedHeight(80)
@@ -149,7 +161,8 @@ class MainWindow(QMainWindow):
         # ---- OCR -------------------------------------------------------------
         ocr = QGroupBox("Text recognition")
         ocr_layout = QVBoxLayout(ocr)
-        ocr_layout.addWidget(QLabel("Always reads Chinese, Japanese and English. Extra scripts to read:"))
+        ocr_layout.addWidget(self._wrapped_label("Always reads Chinese, Japanese and English. "
+                                                 "Extra scripts to read:"))
         scripts = QGridLayout()
         self.script_boxes: dict[str, QCheckBox] = {}
         for i, (key, label) in enumerate(EXTRA_SCRIPTS.items()):
@@ -165,9 +178,13 @@ class MainWindow(QMainWindow):
         self.min_conf = QDoubleSpinBox()
         self.min_conf.setRange(0.0, 1.0)
         self.min_conf.setSingleStep(0.05)
-        self.upscale = QCheckBox("Enlarge small chat fonts before reading")
+        self.min_conf.setToolTip("Lines the text recognizer is less sure about than this (0–1) are skipped. "
+                                 "Raise it if you see garbled lines; lower it if real chat lines go missing.")
+        self.upscale = QCheckBox("Enlarge small text before reading")
+        self.upscale.setToolTip("Scale up small chat fonts before recognising them (slower, more accurate)")
         ocr_form.addRow("Check every", self.interval)
         ocr_form.addRow("Min. confidence", self.min_conf)
+        ocr_form.labelForField(self.min_conf).setToolTip(self.min_conf.toolTip())
         ocr_form.addRow(self.upscale)
         ocr_layout.addLayout(ocr_form)
         root.addWidget(ocr)
@@ -195,6 +212,29 @@ class MainWindow(QMainWindow):
         self.load_settings(settings)
         self._wire()
         self._loading = False
+        self._fit_to_content()
+
+    @staticmethod
+    def _wrapped_label(text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setTextFormat(Qt.TextFormat.PlainText)
+        lbl.setWordWrap(True)
+        return lbl
+
+    def _fit_to_content(self) -> None:
+        """Size the window from the content's minimum width (no clipping), capped to the screen."""
+        content = self._scroll.widget()
+        content.adjustSize()
+        hint = content.minimumSizeHint()
+        sb = self._scroll.verticalScrollBar().sizeHint().width()
+        width = max(460, hint.width() + sb + 4)
+        height = 820
+        screen = self.screen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            width = min(width, avail.width())
+            height = min(height, avail.height() - 40)
+        self.resize(width, max(300, height))
 
     # ------------------------------------------------------------------
     def load_settings(self, s: Settings) -> None:
@@ -219,6 +259,7 @@ class MainWindow(QMainWindow):
         self.opacity.setValue(int(round(s.window_opacity * 100)))
         self.on_top.setChecked(s.always_on_top)
         self.show_original.setChecked(s.show_original)
+        self.auto_start.setChecked(s.auto_start)
         self._update_service_fields()
         self._loading = False
 
@@ -259,6 +300,7 @@ class MainWindow(QMainWindow):
         self.opacity.valueChanged.connect(lambda v: self._emit("window_opacity", v / 100))
         self.on_top.toggled.connect(lambda v: self._emit("always_on_top", v))
         self.show_original.toggled.connect(lambda v: self._emit("show_original", v))
+        self.auto_start.toggled.connect(lambda v: self._emit("auto_start", v))
 
     def _service_changed(self) -> None:
         self._update_service_fields()
@@ -266,11 +308,12 @@ class MainWindow(QMainWindow):
 
     def _update_service_fields(self) -> None:
         svc = self.service_combo.currentData()
-        self.models_btn.setVisible(svc == "local")
-        self.deepl_key.setEnabled(svc == "deepl")
-        self.gcloud_key.setEnabled(svc == "gcloud")
-        self.libre_url.setEnabled(svc == "libre")
-        self.libre_key.setEnabled(svc == "libre")
+        form = self._service_form
+        form.setRowVisible(self.models_btn, svc == "local")
+        form.setRowVisible(self.deepl_key, svc == "deepl")
+        form.setRowVisible(self.gcloud_key, svc == "gcloud")
+        form.setRowVisible(self.libre_url, svc == "libre")
+        form.setRowVisible(self.libre_key, svc == "libre")
 
     def selected_scripts(self) -> list[str]:
         return [k for k, cb in self.script_boxes.items() if cb.isChecked()]
