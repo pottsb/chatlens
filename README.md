@@ -6,9 +6,18 @@ window you can put on your second (or third, or fourth) monitor.
 
 Works on **Windows 10/11** and **Linux (X11 and Wayland)**.
 
-## Install
+## Quick start
 
-Needs Python 3.10 or newer.
+Needs Python 3.10 or newer. From the project folder:
+
+- **Linux:** `./start.sh`
+- **Windows:** double-click `start.bat`
+
+The first run creates `.venv` and installs everything; later runs start straight away.
+Arguments are passed through (`./start.sh --debug`, `start.bat --reset`). `start.sh`
+reinstalls by itself when `pyproject.toml` changes; on Windows use `start.bat --reinstall`.
+
+## Manual install
 
 ```bash
 git clone <this repo> chatlens && cd chatlens

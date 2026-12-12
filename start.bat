@@ -1,0 +1,48 @@
+@echo off
+rem Start ChatLens on Windows. Creates .venv and installs dependencies on first run.
+rem To force a reinstall, run: start.bat --reinstall
+rem Other arguments are passed to chatlens (e.g. start.bat --debug, start.bat --reset).
+setlocal EnableExtensions
+cd /d "%~dp0"
+
+set "VENV=.venv"
+set "VPY=%VENV%\Scripts\python.exe"
+set "MARKER=%VENV%\.chatlens-installed"
+
+if /i "%~1"=="--reinstall" (
+    if exist "%MARKER%" del "%MARKER%"
+    shift
+)
+
+if not exist "%VPY%" (
+    set "PY="
+    py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1 && set "PY=py -3"
+    if not defined PY (
+        python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1 && set "PY=python"
+    )
+    if not defined PY (
+        echo ChatLens needs Python 3.10 or newer. Install it from https://www.python.org/downloads/
+        echo and tick "Add python.exe to PATH" during setup.
+        pause
+        exit /b 1
+    )
+    echo Creating virtual environment in %VENV% ...
+    call %%PY%% -m venv "%VENV%" || goto :fail
+)
+
+if not exist "%MARKER%" (
+    echo Installing ChatLens and its dependencies ^(first run takes a minute^) ...
+    "%VPY%" -m pip --version >nul 2>&1 || "%VPY%" -m ensurepip --upgrade || goto :fail
+    "%VPY%" -m pip install --disable-pip-version-check -q -e . || goto :fail
+    type nul > "%MARKER%"
+)
+
+rem pythonw would hide the console, but then errors are invisible; keep python for now.
+"%VPY%" -m chatlens %1 %2 %3 %4 %5 %6 %7 %8 %9
+exit /b %ERRORLEVEL%
+
+:fail
+echo.
+echo Setup failed. See the messages above.
+pause
+exit /b 1
