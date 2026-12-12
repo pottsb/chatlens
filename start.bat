@@ -32,8 +32,13 @@ if not exist "%VPY%" (
 
 if not exist "%MARKER%" (
     echo Installing ChatLens and its dependencies ^(first run takes a minute^) ...
-    "%VPY%" -m pip --version >nul 2>&1 || "%VPY%" -m ensurepip --upgrade || goto :fail
-    "%VPY%" -m pip install --disable-pip-version-check -q -e . || goto :fail
+    "%VPY%" -m pip --version >nul 2>&1 || "%VPY%" -m ensurepip --upgrade >nul || goto :fail
+    rem Build chatter goes to a log that's shown only if the install fails.
+    "%VPY%" -m pip install --disable-pip-version-check -q -e . > "%VENV%\install.log" 2>&1 || (
+        type "%VENV%\install.log"
+        echo Full log: %VENV%\install.log
+        goto :fail
+    )
     type nul > "%MARKER%"
 )
 

@@ -198,3 +198,70 @@ def test_snapshot_that_never_arrives_restores_windows(qapp):
 def test_corrupt_saved_geometry_is_ignored(qapp):
     app = _fake_app(control_geometry="zz-not-hex", translation_geometry="also bad")
     app.shutdown()
+
+
+def test_models_dialog_downloads_selected(qapp, tmp_path):
+    from PySide6.QtCore import Qt as _Qt
+
+    from chatlens.local_translate import ModelIndex
+    from chatlens.ui.models_dialog import ModelsDialog
+
+    index_data = [
+        {"from_code": c, "to_code": "en", "from_name": n, "to_name": "English", "package_version": "1",
+         "links": [f"https://example.invalid/{c}.argosmodel"]}
+        for c, n in (("ru", "Russian"), ("sv", "Swedish"), ("ja", "Japanese"))
+    ]
+
+    class Store:
+        def __init__(self):
+            session = type("S", (), {"get": lambda *a, **k: type("R", (), {"json": lambda s: index_data,
+                                                                         "raise_for_status": lambda s: None})()})()
+            self.index = ModelIndex(tmp_path, session)
+            self.installed = {"ja"}
+
+        def is_installed(self, pkg):
+            return pkg.from_code in self.installed
+
+        def install(self, pkg, status=None, cancelled=None):
+            status and status(f"Downloading {pkg.from_name}")
+            self.installed.add(pkg.from_code)
+
+    store = Store()
+    dlg = ModelsDialog(store, "en")
+    assert _wait_for(lambda: dlg.list.count() == 3, 5000)
+    items = {dlg.list.item(i).text(): dlg.list.item(i) for i in range(3)}
+    assert items["Japanese  — installed"].checkState() == _Qt.CheckState.Checked
+    assert items["Russian"].checkState() == _Qt.CheckState.Checked  # common language preselected
+    assert items["Swedish"].checkState() == _Qt.CheckState.Unchecked
+    dlg.download_btn.click()
+    assert _wait_for(lambda: "Done" in dlg.status.text(), 5000), dlg.status.text()
+    assert store.installed == {"ja", "ru"}
+    dlg.reject()
+
+
+def test_offline_is_default_and_shows_models_button(qapp):
+    from chatlens.ui.main_window import MainWindow
+
+    w = MainWindow(Settings())
+    assert w.service_combo.currentData() == "local"
+    assert not w.models_btn.isHidden()
+    w.service_combo.setCurrentIndex(w.service_combo.findData("deepl"))
+    assert w.models_btn.isHidden()
+
+
+def test_preview_does_not_grow_with_each_frame(qapp):
+    from PySide6.QtWidgets import QApplication
+
+    from chatlens.ui.main_window import MainWindow
+
+    w = MainWindow(Settings())
+    w.show()
+    QApplication.processEvents()
+    frame = np.full((700, 1600, 3), 128, np.uint8)  # big region, wide aspect
+    sizes = []
+    for _ in range(15):
+        w.show_preview(frame)
+        QApplication.processEvents()
+        sizes.append((w.preview.width(), w.preview.height(), w.width(), w.height()))
+    assert sizes[-1] == sizes[1], sizes
+    assert w.preview.height() <= 200

@@ -12,7 +12,7 @@ that you can put on another monitor.
 | Capture (Windows, X11) | `mss` | Fast, no dependencies, grabs only the region |
 | Capture (Wayland) | Qt `QScreenCapture` (xdg-desktop-portal + PipeWire) | Wayland blocks direct screen reads; the portal is the supported route. You pick the monitor once in the system dialog |
 | OCR | RapidOCR (PaddleOCR models on ONNX Runtime) | Installs with pip (no Tesseract to set up), good on game fonts. The base model reads CJK and Latin; extra Cyrillic/Korean/… models run per line, and the best reading wins |
-| Translation | Google (free endpoint, no key), DeepL (key), LibreTranslate (self-hostable) | Can be swapped in settings; results are cached |
+| Translation | **Offline by default**: Argos Translate models run with CTranslate2 (SentencePiece or Moses+BPE tokenisation), Lingua for language ID. Online options: Google (free endpoint), Google Cloud, DeepL, LibreTranslate | Free and unlimited, nothing to block, private. Models are downloaded per language on demand or from a dialog; other target languages pivot through English. Results are cached |
 
 ## How it runs
 

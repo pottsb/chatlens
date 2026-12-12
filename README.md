@@ -35,7 +35,7 @@ Windows (PowerShell):
 ```
 
 The first time it reads text, ChatLens downloads the OCR models (~30 MB) into the RapidOCR
-package folder. After that it works offline, apart from the translation requests.
+package folder.
 
 ## Run
 
@@ -74,20 +74,36 @@ captured by any screen reader. If the game runs as administrator, run ChatLens a
 |---|---|
 | Capture method | *Automatic* picks Direct (mss) on Windows/X11 and the portal on Wayland |
 | Translate into | Target language (English by default) |
-| Service | **Google (free, unofficial)**: no key, but Google sometimes blocks it (HTTP 429). **Google Cloud**: official API key. **DeepL**: free API key works (500k chars/month). **LibreTranslate**: self-host it or use a public instance |
+| Service | **Offline on this PC (default, free)**: see below. **Google (free, unofficial)**: no key, but Google often blocks it (HTTP 429). **Google Cloud**: official API key. **DeepL**: API key (free tier: 500k chars/month). **LibreTranslate**: self-host it or use an instance with a key |
 | Keep player names untranslated | `[Team] Name: message` → only `message` is translated |
 | Extra scripts | The base OCR model reads Chinese, Japanese and Latin script. Tick Cyrillic, Korean, Arabic… to read those too (each adds a little CPU per change) |
 | Check every | How often the region is grabbed. OCR runs only when the pixels change |
 | Min. confidence | Drop OCR lines below this score (raise it if junk appears) |
 | Enlarge small chat fonts | Upscales tiny text before OCR (decided automatically per region) |
 
+### Offline translation (the free default)
+
+Translation runs on your own CPU with the open [Argos Translate](https://github.com/argosopentech/argos-translate)
+models (OPUS-MT based, about 45 languages). Each language is a one-time download of
+75–300 MB, stored in `~/.local/share/chatlens/models` (Linux) or `%LOCALAPPDATA%\ChatLens\models`
+(Windows). After that, translating a line takes about 20–100 ms and nothing leaves your PC.
+
+- Click **Download languages for offline use…** to fetch the languages you expect before a match.
+  Anything you skip is downloaded automatically the first time it shows up in chat; the
+  status bar shows progress, and that line waits until the download finishes.
+- Target languages other than English are reached through English (e.g. Spanish → English → German).
+- Quality is good for Russian, Spanish, Japanese, Chinese, Turkish and other European languages.
+  **Korean is poor** with the current Argos model; for Korean-heavy chat, DeepL or Google Cloud
+  does much better.
+
 Settings live in `~/.config/chatlens/settings.json` (Linux) or `%APPDATA%\ChatLens\settings.json`
 (Windows). `chatlens --reset` starts from defaults.
 
 ## Privacy
 
-Only the chat lines that look non-English are sent to the translation service you pick. Lines
-already in English are filtered out on your machine. OCR runs locally. Uncertain Latin-script
+With the default offline service nothing is sent anywhere. OCR and translation both run
+locally; the network is used only to download models. With an online service, only the chat
+lines that look non-English are sent; lines already in English are filtered out on your machine. Uncertain Latin-script
 lines (e.g. Spanish without accents) are sent, and dropped if the service says they were English.
 
 ## How it works

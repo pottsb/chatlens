@@ -1,0 +1,361 @@
+"""Free, offline translation on this PC.
+
+Uses the open Argos Translate models (OpenNMT, run with CTranslate2 + SentencePiece) and
+Lingua for language identification. Models are downloaded once per language pair from the
+Argos package index and cached in the user data folder; after that nothing leaves the machine.
+Pairs without a direct model are pivoted through English.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+import requests
+
+from chatlens.textutil import Script, char_script
+from chatlens.translate import Translation, TranslationError, Translator, same_language
+
+log = logging.getLogger(__name__)
+
+INDEX_URL = "https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json"
+INDEX_MAX_AGE = 7 * 24 * 3600
+
+# Source languages Lingua confuses with bigger neighbours on short chat lines
+# (e.g. Turkish → Azerbaijani, Indonesian ↔ Malay). Leaving them out of detection
+# makes the common case right; their models still work as targets.
+_DETECT_EXCLUDE = {"az", "ky", "eo", "eu", "gl", "ga", "ms", "sw"}
+
+# Argos uses a few non-ISO codes.
+_TO_ARGOS = {"zh-cn": "zh", "zh": "zh", "zh-tw": "zt", "pt-br": "pb"}
+
+StatusFn = Callable[[str], None]
+
+
+def models_dir() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "ChatLens"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "chatlens"
+    return base / "models"
+
+
+def argos_code(code: str) -> str:
+    code = code.lower()
+    return _TO_ARGOS.get(code, code.split("-")[0])
+
+
+@dataclass(frozen=True)
+class Package:
+    from_code: str
+    to_code: str
+    from_name: str
+    to_name: str
+    version: str
+    url: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.from_code}_{self.to_code}"
+
+
+class ModelIndex:
+    """The Argos package list, cached on disk so the app works offline after first use."""
+
+    def __init__(self, root: Path, session: Optional[requests.Session] = None) -> None:
+        self.root = root
+        self.session = session or requests.Session()
+        self._packages: Optional[dict[tuple[str, str], Package]] = None
+        self._lock = threading.Lock()
+
+    def _load_raw(self) -> list:
+        cache = self.root / "index.json"
+        fresh = cache.exists() and time.time() - cache.stat().st_mtime < INDEX_MAX_AGE
+        if not fresh:
+            try:
+                resp = self.session.get(INDEX_URL, timeout=15)
+                resp.raise_for_status()
+                data = resp.json()
+                self.root.mkdir(parents=True, exist_ok=True)
+                cache.write_text(json.dumps(data), encoding="utf-8")
+                return data
+            except (requests.RequestException, ValueError, OSError) as exc:
+                if not cache.exists():
+                    raise TranslationError(f"offline: can't download the model list ({exc})") from exc
+                log.warning("Using cached model list; refresh failed: %s", exc)
+        return json.loads(cache.read_text(encoding="utf-8"))
+
+    def packages(self) -> dict[tuple[str, str], Package]:
+        with self._lock:
+            if self._packages is None:
+                pkgs: dict[tuple[str, str], Package] = {}
+                for p in self._load_raw():
+                    try:
+                        pkg = Package(p["from_code"], p["to_code"], p.get("from_name", p["from_code"]),
+                                      p.get("to_name", p["to_code"]), str(p.get("package_version", "")), p["links"][0])
+                    except (KeyError, IndexError, TypeError):
+                        continue
+                    old = pkgs.get((pkg.from_code, pkg.to_code))
+                    if old is None or _version_tuple(pkg.version) > _version_tuple(old.version):
+                        pkgs[(pkg.from_code, pkg.to_code)] = pkg
+                self._packages = pkgs
+            return self._packages
+
+    def route(self, src: str, tgt: str) -> list[Package]:
+        pkgs = self.packages()
+        if (src, tgt) in pkgs:
+            return [pkgs[(src, tgt)]]
+        if src != "en" and tgt != "en" and (src, "en") in pkgs and ("en", tgt) in pkgs:
+            return [pkgs[(src, "en")], pkgs[("en", tgt)]]
+        raise TranslationError(f"offline: no model for {src} → {tgt}")
+
+    def source_languages(self, target: str = "en") -> list[Package]:
+        """Packages that translate into `target` (directly), sorted by language name."""
+        return sorted((p for (s, t), p in self.packages().items() if t == target), key=lambda p: p.from_name)
+
+
+def _version_tuple(v: str) -> tuple:
+    return tuple(int(x) if x.isdigit() else 0 for x in v.split("."))
+
+
+def _has_model(p: Path) -> bool:
+    """Argos packages ship either a SentencePiece model or (OPUS-MT derived) Moses + BPE codes."""
+    return (p / "model" / "model.bin").exists() and (
+        (p / "sentencepiece.model").exists() or (p / "bpe.model").exists())
+
+
+def sp_detokenize(tokens: list[str]) -> str:
+    # Join pieces ourselves: some packages' target pieces aren't in the source SentencePiece
+    # model, and sp.decode would then leave the "▁" word markers in the text.
+    return "".join(tokens).replace("\u2581", " ").strip()
+
+
+def bpe_detokenize(tokens: list[str]) -> list[str]:
+    return " ".join(tokens).replace("@@ ", "").removesuffix("@@").replace(" @-@ ", "-").split()
+
+
+class _Model:
+    def __init__(self, path: Path, from_code: str, to_code: str, threads: int) -> None:
+        import ctranslate2
+
+        self.translator = ctranslate2.Translator(str(path / "model"), device="cpu", compute_type="int8",
+                                                 inter_threads=1, intra_threads=threads)
+        self.lock = threading.Lock()
+        if (path / "sentencepiece.model").exists():
+            import sentencepiece
+
+            self.sp = sentencepiece.SentencePieceProcessor(model_file=str(path / "sentencepiece.model"))
+            self.bpe = None
+        else:
+            import codecs
+
+            from sacremoses import MosesDetokenizer, MosesTokenizer
+            from subword_nmt.apply_bpe import BPE
+
+            self.sp = None
+            with codecs.open(str(path / "bpe.model"), encoding="utf-8") as fh:
+                self.bpe = BPE(fh)
+            self.moses_tok = MosesTokenizer(from_code)
+            self.moses_detok = MosesDetokenizer(to_code)
+
+    def translate(self, text: str) -> str:
+        if self.sp is not None:
+            tokens = self.sp.encode(text, out_type=str)
+        else:
+            tokens = self.bpe.segment_tokens(self.moses_tok.tokenize(text, escape=False))
+        with self.lock:
+            result = self.translator.translate_batch([tokens], beam_size=2, max_decoding_length=256)
+        hyp = result[0].hypotheses[0]
+        if self.sp is not None:
+            return sp_detokenize(hyp)
+        return self.moses_detok.detokenize(bpe_detokenize(hyp)).strip()
+
+
+class ModelStore:
+    """Downloads, unpacks and loads Argos models."""
+
+    def __init__(self, root: Optional[Path] = None, session: Optional[requests.Session] = None) -> None:
+        self.root = root or models_dir()
+        self.session = session or requests.Session()
+        self.session.headers.setdefault("User-Agent", "ChatLens/0.1")
+        self.index = ModelIndex(self.root, self.session)
+        self._loaded: dict[str, _Model] = {}
+        self._lock = threading.Lock()
+        self._pkg_locks: dict[str, threading.Lock] = {}
+        self.threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+
+    def installed_path(self, pkg: Package) -> Path:
+        return self.root / pkg.key
+
+    def is_installed(self, pkg: Package) -> bool:
+        return _has_model(self.installed_path(pkg))
+
+    def _pkg_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            return self._pkg_locks.setdefault(key, threading.Lock())
+
+    def install(self, pkg: Package, status: Optional[StatusFn] = None,
+                cancelled: Optional[Callable[[], bool]] = None) -> Path:
+        """Download and unpack a package (no-op if already installed)."""
+        with self._pkg_lock(pkg.key):
+            dest = self.installed_path(pkg)
+            if self.is_installed(pkg):
+                return dest
+            self.root.mkdir(parents=True, exist_ok=True)
+            label = f"{pkg.from_name} → {pkg.to_name}"
+            with tempfile.TemporaryDirectory(dir=self.root, prefix=".dl-") as tmp:
+                archive = Path(tmp) / "pkg.zip"
+                self._download(pkg.url, archive, label, status, cancelled)
+                unpacked = Path(tmp) / "unpacked"
+                _safe_extract(archive, unpacked)
+                src = _find_model_dir(unpacked)
+                if src is None:
+                    raise TranslationError(f"offline: the {label} package has an unexpected layout")
+                if dest.exists():
+                    shutil.rmtree(dest)
+                shutil.move(str(src), str(dest))
+            if status:
+                status(f"Installed offline model {label}")
+            return dest
+
+    def _download(self, url: str, out: Path, label: str, status: Optional[StatusFn],
+                  cancelled: Optional[Callable[[], bool]]) -> None:
+        try:
+            with self.session.get(url, stream=True, timeout=30) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("Content-Length") or 0)
+                done, last_pct = 0, -10
+                with open(out, "wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=1 << 16):
+                        if cancelled and cancelled():
+                            raise TranslationError("offline: download cancelled")
+                        fh.write(chunk)
+                        done += len(chunk)
+                        pct = int(done * 100 / total) if total else -1
+                        if status and (pct >= last_pct + 10 or pct == -1 and done % (8 << 20) < len(chunk)):
+                            last_pct = pct
+                            size = f"{done / 1e6:.0f}/{total / 1e6:.0f} MB" if total else f"{done / 1e6:.0f} MB"
+                            status(f"Downloading offline model {label}: {size}")
+        except requests.RequestException as exc:
+            raise TranslationError(f"offline: downloading the {label} model failed: {exc}") from exc
+
+    def model(self, pkg: Package, status: Optional[StatusFn] = None) -> _Model:
+        with self._lock:
+            m = self._loaded.get(pkg.key)
+        if m is not None:
+            return m
+        path = self.install(pkg, status)
+        with self._pkg_lock(pkg.key):
+            with self._lock:
+                m = self._loaded.get(pkg.key)
+            if m is None:
+                try:
+                    m = _Model(path, pkg.from_code, pkg.to_code, self.threads)
+                except Exception as exc:  # corrupt files etc.
+                    raise TranslationError(f"offline: could not load the {pkg.key} model: {exc}") from exc
+                with self._lock:
+                    self._loaded[pkg.key] = m
+        return m
+
+
+_shared_store: Optional[ModelStore] = None
+_shared_lock = threading.Lock()
+
+
+def shared_store() -> ModelStore:
+    """One store per process so the translator and the download dialog share locks and loaded models."""
+    global _shared_store
+    with _shared_lock:
+        if _shared_store is None:
+            _shared_store = ModelStore()
+        return _shared_store
+
+
+def _safe_extract(archive: Path, dest: Path) -> None:
+    dest = dest.resolve()
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            for member in zf.infolist():
+                target = (dest / member.filename).resolve()
+                if target != dest and dest not in target.parents:
+                    raise TranslationError("offline: refusing a model archive with unsafe paths")
+            zf.extractall(dest)
+    except zipfile.BadZipFile as exc:
+        raise TranslationError(f"offline: the downloaded model is not a valid archive: {exc}") from exc
+
+
+def _find_model_dir(root: Path) -> Optional[Path]:
+    for cand in [root, *[p for p in root.rglob("*") if p.is_dir()]]:
+        if _has_model(cand):
+            return cand
+    return None
+
+
+class LanguageDetector:
+    """Lingua restricted to languages we can translate, with script-aware preprocessing."""
+
+    def __init__(self, codes: list[str]) -> None:
+        from lingua import IsoCode639_1, LanguageDetectorBuilder
+
+        isos = []
+        for c in sorted(set(codes) | {"en"}):
+            iso = getattr(IsoCode639_1, c.upper(), None)
+            if iso is not None:
+                isos.append(iso)
+        self._detector = LanguageDetectorBuilder.from_iso_codes_639_1(*isos).with_minimum_relative_distance(0.05).build()
+
+    def detect(self, text: str) -> Optional[str]:
+        # Mixed lines like "ok Vlad привет": judge by the non-Latin part.
+        non_latin = [ch for ch in text if char_script(ch) not in (None, Script.LATIN)]
+        if len(non_latin) >= 2:
+            text = "".join(ch for ch in text if char_script(ch) is not Script.LATIN)
+        lang = self._detector.detect_language_of(text)
+        return lang.iso_code_639_1.name.lower() if lang is not None else None
+
+
+class LocalTranslator(Translator):
+    name = "local"
+    max_parallel = 1  # CTranslate2 already uses several CPU threads per call
+
+    def __init__(self, store: Optional[ModelStore] = None) -> None:
+        super().__init__()
+        self.store = store or shared_store()
+        self.status_callback: Optional[StatusFn] = None
+        self._detector: Optional[LanguageDetector] = None
+        self._det_lock = threading.Lock()
+
+    def _status(self, msg: str) -> None:
+        log.info(msg)
+        if self.status_callback:
+            self.status_callback(msg)
+
+    def detector(self) -> LanguageDetector:
+        with self._det_lock:
+            if self._detector is None:
+                sources = {s for (s, t) in self.store.index.packages() if t == "en"}
+                sources = {"zh" if s == "zt" else s for s in sources if s != "pb"} - _DETECT_EXCLUDE
+                self._detector = LanguageDetector(sorted(sources))
+            return self._detector
+
+    def translate(self, text: str, target: str) -> Translation:
+        src = self.detector().detect(text)
+        if src is None:
+            # Too ambiguous to tell (usually short slang or OCR noise): pass it through untouched.
+            return Translation(text, "")
+        tgt = argos_code(target)
+        if same_language(src, tgt):
+            return Translation(text, src)
+        out = text
+        for pkg in self.store.index.route(src, tgt):
+            out = self.store.model(pkg, self._status).translate(out)
+        return Translation(out, src)

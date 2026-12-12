@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QVBoxLayout,
@@ -37,6 +38,7 @@ class MainWindow(QMainWindow):
     startStopRequested = Signal()
     showTranslationsRequested = Signal()
     backendChangeRequested = Signal(str)
+    manageModelsRequested = Signal()
     settingChanged = Signal(str, object)  # field name, value
     closing = Signal()
 
@@ -72,7 +74,11 @@ class MainWindow(QMainWindow):
         self.region_label.setWordWrap(True)
         self.preview = QLabel("Preview appears here while watching")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(320, 120)
+        # Fixed height and an "Ignored" size policy: the label must never ask the layout for room
+        # to fit its pixmap, or each frame (scaled to the label's size) would enlarge it a bit more.
+        self.preview.setMinimumWidth(200)
+        self.preview.setFixedHeight(160)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.preview.setStyleSheet("QLabel { background: #111; color: #777; border: 1px solid #333; }")
         grid.addWidget(QLabel("Capture method"), 0, 0)
         grid.addWidget(self.backend_combo, 0, 1, 1, 2)
@@ -93,7 +99,8 @@ class MainWindow(QMainWindow):
         for name, code in TARGET_LANGUAGES.items():
             self.target_combo.addItem(name, code)
         self.service_combo = QComboBox()
-        for label, key in (("Google (free, unofficial)", "google"), ("Google Cloud (API key)", "gcloud"),
+        for label, key in (("Offline on this PC (free)", "local"), ("Google (free, unofficial)", "google"),
+                           ("Google Cloud (API key)", "gcloud"),
                            ("DeepL (API key)", "deepl"), ("LibreTranslate", "libre")):
             self.service_combo.addItem(label, key)
         self.deepl_key = QLineEdit()
@@ -106,10 +113,13 @@ class MainWindow(QMainWindow):
         self.libre_key = QLineEdit()
         self.libre_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.libre_key.setPlaceholderText("optional")
+        self.models_btn = QPushButton("Download languages for offline use…")
+        self.models_btn.setToolTip("Fetch translation models now so a match isn't interrupted by a download")
         self.split_speaker = QCheckBox("Keep player names / [Team] tags untranslated")
         self.show_english = QCheckBox("Also list lines that are already in the target language")
         form.addRow("Translate into", self.target_combo)
         form.addRow("Service", self.service_combo)
+        form.addRow("", self.models_btn)
         form.addRow("DeepL key", self.deepl_key)
         form.addRow("Google Cloud key", self.gcloud_key)
         form.addRow("Libre URL", self.libre_url)
@@ -206,6 +216,7 @@ class MainWindow(QMainWindow):
         self.select_btn.clicked.connect(lambda: self.selectRegionRequested.emit(self.source_combo.currentData() or ""))
         self.start_btn.clicked.connect(self.startStopRequested.emit)
         self.show_tr_btn.clicked.connect(self.showTranslationsRequested.emit)
+        self.models_btn.clicked.connect(self.manageModelsRequested.emit)
         self.backend_combo.currentIndexChanged.connect(
             lambda: None if self._loading else self.backendChangeRequested.emit(self.backend_combo.currentData()))
         self.target_combo.currentIndexChanged.connect(lambda: self._emit("target_lang", self.target_combo.currentData()))
@@ -232,6 +243,7 @@ class MainWindow(QMainWindow):
 
     def _update_service_fields(self) -> None:
         svc = self.service_combo.currentData()
+        self.models_btn.setVisible(svc == "local")
         self.deepl_key.setEnabled(svc == "deepl")
         self.gcloud_key.setEnabled(svc == "gcloud")
         self.libre_url.setEnabled(svc == "libre")
@@ -262,7 +274,7 @@ class MainWindow(QMainWindow):
 
     def show_preview(self, frame: np.ndarray) -> None:
         pix = QPixmap.fromImage(rgb_to_qimage(frame))
-        self.preview.setPixmap(pix.scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+        self.preview.setPixmap(pix.scaled(self.preview.contentsRect().size(), Qt.AspectRatioMode.KeepAspectRatio,
                                           Qt.TransformationMode.SmoothTransformation))
 
     def set_status(self, text: str) -> None:

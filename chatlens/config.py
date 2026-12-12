@@ -39,7 +39,7 @@ class Region:
 @dataclass
 class Settings:
     target_lang: str = "en"
-    translator: str = "google"  # google | gcloud | deepl | libre
+    translator: str = "local"  # local | google | gcloud | deepl | libre
     deepl_key: str = ""
     gcloud_key: str = ""
     libre_url: str = "https://libretranslate.com"

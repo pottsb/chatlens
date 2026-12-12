@@ -16,6 +16,11 @@ dependencies = [
     "requests>=2.31",
     "rapidocr>=3.4",
     "onnxruntime>=1.17",
+    "ctranslate2>=4.0",
+    "sentencepiece>=0.2",
+    "lingua-language-detector>=2.0",
+    "sacremoses>=0.1",
+    "subword-nmt>=0.3.8",
 ]
 
 [project.optional-dependencies]

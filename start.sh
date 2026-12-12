@@ -31,8 +31,14 @@ fi
 if [ ! -f "$MARKER" ] || [ pyproject.toml -nt "$MARKER" ]; then
     echo "Installing ChatLens and its dependencies (first run takes a minute) ..."
     # venvs made by some tools (e.g. uv) have no pip; add it if missing
-    "$VENV/bin/python" -m pip --version >/dev/null 2>&1 || "$VENV/bin/python" -m ensurepip --upgrade
-    "$VENV/bin/python" -m pip install --disable-pip-version-check -q -e .
+    "$VENV/bin/python" -m pip --version >/dev/null 2>&1 || "$VENV/bin/python" -m ensurepip --upgrade >/dev/null
+    # Keep the console clean: build chatter goes to a log that's shown only if the install fails.
+    LOG="$VENV/install.log"
+    if ! "$VENV/bin/python" -m pip install --disable-pip-version-check -q -e . >"$LOG" 2>&1; then
+        cat "$LOG" >&2
+        echo "Install failed (full log: $LOG)" >&2
+        exit 1
+    fi
     touch "$MARKER"
 fi
 

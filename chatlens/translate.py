@@ -206,6 +206,11 @@ class CachedTranslator:
     def max_parallel(self) -> int:
         return getattr(self.inner, "max_parallel", 1)
 
+    def set_status_callback(self, fn) -> None:
+        """Let translators that download things (offline models) report progress."""
+        if hasattr(self.inner, "status_callback"):
+            self.inner.status_callback = fn
+
     def translate(self, text: str, target: str) -> Translation:
         key = (text, target)
         with self._lock:
@@ -223,8 +228,12 @@ class CachedTranslator:
 
 def make_translator(kind: str, deepl_key: str = "", libre_url: str = "", libre_key: str = "",
                     gcloud_key: str = "") -> CachedTranslator:
-    if kind == "deepl":
-        inner: Translator = DeepLTranslator(deepl_key)
+    if kind == "local":
+        from chatlens.local_translate import LocalTranslator
+
+        inner: Translator = LocalTranslator()
+    elif kind == "deepl":
+        inner = DeepLTranslator(deepl_key)
     elif kind == "gcloud":
         inner = GoogleCloudTranslator(gcloud_key)
     elif kind == "libre":

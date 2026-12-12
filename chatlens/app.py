@@ -8,7 +8,7 @@ import sys
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import QObject, QRect, QThread, QTimer, Signal
+from PySide6.QtCore import QLoggingCategory, QObject, QRect, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from chatlens import __version__
@@ -23,6 +23,7 @@ from chatlens.ui.translation_window import TranslationWindow
 log = logging.getLogger("chatlens")
 
 PROCESSOR_FIELDS = {"target_lang", "split_speaker", "show_english", "ocr_extra_scripts", "min_confidence", "upscale_small_text"}
+QUIET_QT_LOG_RULES = "qt.multimedia.ffmpeg.info=false\nqt.qpa.services.warning=false"
 TRANSLATOR_FIELDS = {"translator", "deepl_key", "libre_url", "libre_key", "gcloud_key"}
 
 
@@ -81,6 +82,7 @@ class ChatLensApp(QObject):
         self.main.showTranslationsRequested.connect(self.show_translation_window)
         self.main.settingChanged.connect(self.on_setting)
         self.main.backendChangeRequested.connect(self.change_backend)
+        self.main.manageModelsRequested.connect(self.manage_models)
         self.main.closing.connect(self.shutdown)
         self.tw.settingsChanged.connect(self._on_tw_setting)
 
@@ -233,6 +235,12 @@ class ChatLensApp(QObject):
         self.tw.show()
         self.tw.raise_()
 
+    def manage_models(self) -> None:
+        from chatlens.local_translate import shared_store
+        from chatlens.ui.models_dialog import ModelsDialog
+
+        ModelsDialog(shared_store(), self.settings.target_lang, self.main).exec()
+
     def change_backend(self, kind: str) -> None:
         self.settings.capture_backend = kind
         self._save()
@@ -340,6 +348,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
+    if not args.debug:
+        # Harmless startup chatter: the FFmpeg banner, and the portal app-ID warning shown when
+        # packaging/chatlens.desktop isn't installed. QT_LOGGING_RULES still overrides this.
+        QLoggingCategory.setFilterRules(QUIET_QT_LOG_RULES)
     qapp = QApplication.instance() or QApplication(sys.argv[:1])
     qapp.setApplicationName("ChatLens")
     qapp.setOrganizationName("ChatLens")

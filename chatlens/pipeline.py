@@ -133,6 +133,8 @@ class Processor(QObject):
             self.status.emit("Watching")
         if self._translator is None:
             self._translator = self._translator_factory()
+            if hasattr(self._translator, "set_status_callback"):
+                self._translator.set_status_callback(self.status.emit)
             if self._pool is not None:  # service changed: its parallelism may differ
                 self._pool.shutdown(wait=False)
                 self._pool = None
