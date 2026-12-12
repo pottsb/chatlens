@@ -162,3 +162,8 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -m "not ocr"  # skip tests that need 
 
 `chatlens` is the windowed entry point (no console on Windows); `chatlens-console` is the same
 app with log output in the terminal.
+
+## License
+
+[MIT](LICENSE). The translation models, OCR models and libraries ChatLens downloads or depends on
+have their own licenses (for example, the OPUS-MT models behind most offline language packs are CC-BY 4.0).
