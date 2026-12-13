@@ -482,6 +482,13 @@ class LanguageDetector:
     # English near 0; UI words top out around 0.35–0.5 with English still at 0.1 or more.
     LATIN_MIN_CONFIDENCE = 0.4
     LATIN_MAX_TARGET_CONFIDENCE = 0.1
+    # One word is too little for the statistics: unfamiliar English words ("Flashbang!") score
+    # 0.4 or more for some language. Real foreign single words mostly match the common-word
+    # lists; the rest ("Schnell", "Prosze") still score well above this.
+    SINGLE_WORD_MIN_CONFIDENCE = 0.6
+    # Languages Lingua guesses for English words far more often than they really occur:
+    # Tagalog takes "Flashbang" (0.41) and "Banana" (0.70). Their common words still count.
+    NOISY_MIN_CONFIDENCE = {"tl": 0.8}
 
     def __init__(self, codes: list[str]) -> None:
         from lingua import IsoCode639_1, LanguageDetectorBuilder
@@ -521,7 +528,11 @@ class LanguageDetector:
         if top == target:
             return target
         target_value = next((v for code, v in conf if code == target), 0.0)
-        if top_value >= self.LATIN_MIN_CONFIDENCE and target_value < self.LATIN_MAX_TARGET_CONFIDENCE:
+        min_conf = self.LATIN_MIN_CONFIDENCE
+        if len(re.findall(r"[^\W\d_]+", text)) == 1:
+            min_conf = self.SINGLE_WORD_MIN_CONFIDENCE
+        min_conf = max(min_conf, self.NOISY_MIN_CONFIDENCE.get(top, 0.0))
+        if top_value >= min_conf and target_value < self.LATIN_MAX_TARGET_CONFIDENCE:
             return top
         # Ties between related languages ("vamos": es/pt): let the detector pick among them.
         tied = tied_languages(text)

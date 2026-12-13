@@ -27,6 +27,9 @@ _ENGLISH_WORDS = set(
     long short ct round rounds save buy force half pistol rifle sniper ammo armor kit drop
     kekw sadge copium pog poggers lul lulw monkas pepega rekt cringe based ratio sus gz grats
     u hits hit given taken damage dmg hp kills deaths assists headshot hs specialist killed
+    flashbang flashbangs flashbanged flashed nades molotov molotovs incendiary inc decoy grenade
+    grenades smokes smoked util utility retake retaking rotating rotate lurking anyway damn bruh
+    banana catwalk underpass connector ramp ladder halls tunnels insane unlucky
     """.split()
 )
 
@@ -37,6 +40,28 @@ def is_english_word(word: str) -> bool:
 
 # Letters that almost never appear in English text but are common in other Latin-script languages.
 _NON_ENGLISH_LATIN = set("áàâäãåąćčçďéèêëěęğíìîïıłľĺńňñóòôöõőøœřśšşßťúùûüůűýÿźžżæþð¿¡")
+
+# Cyrillic and Greek letters that look like Latin ones. OCR's per-script readers sometimes
+# return them inside English text ("Е5" with a Cyrillic Е), which then looks Russian/Bulgarian.
+_HOMOGLYPHS = str.maketrans(
+    "АВЕКМНОРСТХаеорсухіјѕІЈЅ" "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧοικνυ",
+    "ABEKMHOPCTXaeopcyxijsIJS" "ABEZHIKMNOPTYXoikvu",
+)
+_HOMOGLYPH_SOURCES = set("АВЕКМНОРСТХаеорсухіјѕІЈЅΑΒΕΖΗΙΚΜΝΟΡΤΥΧοικνυ")
+
+
+def fold_homoglyphs(text: str) -> str:
+    """Turn Cyrillic/Greek look-alikes into Latin letters when the line has no other
+    Cyrillic or Greek letters: "Е3.69 - Е5." → "E3.69 - E5.". Real Russian or Greek
+    text always contains letters without a Latin twin, so it is left alone."""
+    lookalikes = False
+    for ch in text:
+        if char_script(ch) in (Script.CYRILLIC, Script.GREEK):
+            if ch not in _HOMOGLYPH_SOURCES:
+                return text
+            lookalikes = True
+    return text.translate(_HOMOGLYPHS) if lookalikes else text
+
 
 _WORD_RE = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)?", re.UNICODE)
 

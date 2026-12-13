@@ -97,9 +97,13 @@ _COMMON_WORDS_RAW = {
         chce kurwa""",
     "tr": """ben sen biz siz onlar bir bu ve ama cok ne neden nasil nerede burada simdi evet hayir
         tesekkurler sagol selam merhaba iyi kotu oyun oyunlar takim ile icin hadi gel turkce ingilizce
-        yardim lazim istiyorum""",
+        yardim lazim istiyorum tamam abi kanka""",
     "nl": """het een ik jij je hij zij wij ben bent zijn niet nee dank bedankt hallo goed slecht spelen
         spel met voor maar heel wat waarom hoe waar hier nu kom gedaan nederlands engels hulp""",
+    "tl": """ang ng mga ako ikaw ka siya kami tayo kayo sila natin namin hindi oo opo po wala meron
+        salamat ano bakit paano saan dito ngayon kasi yung naman lang talaga sige tara galing pre pare
+        bobo tanga gago tangina putangina lods petmalu ganda pogi kain laro tulong pasensya sa ba yan
+        mag marunong alam gusto""",
     "sv": """jag du han hon vi ni ar inte nej tack hej bra dalig spela spel med for men mycket vad
         varfor hur var har nu kom svenska engelska hjalp""",
 }

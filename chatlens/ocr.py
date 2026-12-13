@@ -17,7 +17,7 @@ from typing import Optional, Sequence
 import numpy as np
 from PIL import Image
 
-from chatlens.textutil import letter_count
+from chatlens.textutil import fold_homoglyphs, letter_count
 
 log = logging.getLogger(__name__)
 
@@ -282,5 +282,5 @@ class OcrEngine:
             if ln.score < self.min_confidence or letter_count(ln.text) < 2:
                 continue
             x0, y0, x1, y1 = ln.box
-            out.append(OcrLine(ln.text, ln.score, tuple(int(v / scale) for v in (x0, y0, x1, y1))))
+            out.append(OcrLine(fold_homoglyphs(ln.text), ln.score, tuple(int(v / scale) for v in (x0, y0, x1, y1))))
         return out

@@ -161,3 +161,18 @@ def test_local_translator_restores_accents_before_the_model(tmp_path):
     tr._detector = _FakeDetector("es")
     assert tr.translate("el habla espanol", "en").text == "He speaks Spanish."
     assert seen == ["él habla español"]
+
+
+# ---- English game words Lingua mistakes for Tagalog (reported: "Flashbang!" → Tagalog) ------
+
+@pytest.mark.parametrize("text", ["Flashbang!", "Banana", "Hookah", "Anyway", "Flashbang! Flashbang!"])
+def test_detector_does_not_call_english_words_tagalog(detector, text):
+    assert detector.detect(text, "en") in (None, "en")
+
+
+@pytest.mark.parametrize("text,lang", [
+    ("salamat po sa inyo", "tl"), ("hindi ako marunong mag english", "tl"),
+    ("Schnell", "de"), ("Szybko", "pl"), ("Tamam", "tr"),
+])
+def test_detector_still_finds_real_single_words_and_tagalog(detector, text, lang):
+    assert detector.detect(text, "en") == lang

@@ -57,3 +57,13 @@ def test_normalize():
     assert normalize("Hello,  World!") == normalize("hello world")
     assert normalize("ＡＢＣ") == "abc"  # full-width folded
     assert normalize("...") == ""
+
+
+def test_fold_homoglyphs_fixes_ocr_lookalikes():
+    from chatlens.textutil import fold_homoglyphs
+
+    assert fold_homoglyphs("Е3.69 - Е5.") == "E3.69 - E5."  # Cyrillic Е read in "E5"
+    assert fold_homoglyphs("M Games о") == "M Games o"
+    assert fold_homoglyphs("привет всем") == "привет всем"  # real Russian untouched
+    assert fold_homoglyphs("Ok Vlad привет") == "Ok Vlad привет"
+    assert fold_homoglyphs("Σας ευχαριστώ") == "Σας ευχαριστώ"
