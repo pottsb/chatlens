@@ -380,3 +380,21 @@ def test_waiting_lines_ignored_after_cancel(qapp):
     tr.callback("ru_en", "offline: download cancelled")
     qapp.processEvents()
     assert updated == [] and errors == []
+
+
+@pytest.mark.ocr
+def test_real_ocr_does_not_reread_lines_that_only_scrolled(cjk_font_path):
+    from chatlens.ocr import OcrEngine
+
+    chat = ["Vlad: привет, как дела?", "Mike: gg wp", "Juan: necesito ayuda", "Ana: buena jugada",
+            "Dima: я на базе", "Kurt: rush mid", "Lena: спасибо всем"]
+    eng = OcrEngine(extra_scripts=("cyrillic",))
+    first = [ln.text for ln in eng.recognize(render_chat(chat[:6], cjk_font_path, size=14, line_h=24))]
+    reads = []
+    real = eng._rec_once
+    eng._rec_once = lambda engine, crop: reads.append(1) or real(engine, crop)
+    second = [ln.text for ln in eng.recognize(render_chat(chat[1:], cjk_font_path, size=14, line_h=24))]
+    assert len(first) == len(second) == 6 and second[:5] == first[1:]
+    # Lines whose neighbours stayed the same are remembered; at most the new line, the one above
+    # it and the new top line are read again (by the base and Cyrillic models).
+    assert len(reads) <= 6

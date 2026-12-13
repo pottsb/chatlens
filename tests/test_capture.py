@@ -191,3 +191,20 @@ def test_crop_and_roundtrip(qapp):
     assert (qimage_to_rgb(rgb_to_qimage(arr)) == arr).all()
     assert crop(arr, Region(backend="t", source="x", x=45, y=0, w=10, h=10)) is not None
     assert crop(arr, Region(backend="t", source="x", x=48, y=0, w=10, h=10)) is None
+
+
+@pytest.mark.parametrize("fmt", ["Format_RGB32", "Format_ARGB32", "Format_RGBX8888", "Format_RGBA8888"])
+def test_crop_video_frame_copies_only_the_region(qapp, fmt):
+    try:
+        from PySide6.QtGui import QImage
+        from PySide6.QtMultimedia import QVideoFrame
+
+        from chatlens.capture import crop_video_frame
+    except Exception as exc:  # QtMultimedia unavailable in this environment
+        pytest.skip(f"QtMultimedia unavailable: {exc}")
+    arr = np.random.default_rng(1).integers(0, 255, (120, 200, 3), dtype=np.uint8)
+    frame = QVideoFrame(rgb_to_qimage(arr).convertToFormat(getattr(QImage.Format, fmt)))
+    got = crop_video_frame(frame, Region(backend="t", source="s", x=37, y=21, w=80, h=50))
+    assert got is not None and (got == arr[21:71, 37:117]).all()
+    clipped = crop_video_frame(frame, Region(backend="t", source="s", x=150, y=100, w=80, h=50))
+    assert (clipped == arr[100:120, 150:200]).all()  # clamped to the frame

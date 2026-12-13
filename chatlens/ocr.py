@@ -7,8 +7,10 @@ recognition models and keep whichever reading has the most letters × confidence
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -29,6 +31,53 @@ EXTRA_SCRIPTS = {
     "el": "Greek",
     "devanagari": "Devanagari (Hindi…)",
 }
+
+
+# ONNX Runtime defaults to one thread per physical core for every session, and its idle
+# threads spin-wait. With a detector plus a recogniser per script that burned ~20 s of CPU
+# per OCR pass on a 16-core CPU. Two threads finish a chat-sized region almost as fast.
+OCR_THREADS = 2
+_ENGINE_PARAMS = {
+    "Global.log_level": "error",
+    "EngineConfig.onnxruntime.intra_op_num_threads": OCR_THREADS,
+    "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+}
+TEXT_SCORE = 0.5  # readings below this are noise (RapidOCR's own default cut-off)
+CACHE_SIZE = 512  # remembered line readings; chat lines that only scroll aren't read again
+
+
+def _no_spinning() -> None:
+    """Make RapidOCR's ONNX sessions sleep instead of spin-waiting between operations."""
+    try:
+        from rapidocr.inference_engine.onnxruntime.main import OrtInferSession
+    except Exception:  # pragma: no cover - RapidOCR internals moved; thread limits still apply
+        log.debug("could not tune ONNX Runtime sessions", exc_info=True)
+        return
+    original = OrtInferSession.__dict__.get("_init_sess_opts")
+    if not isinstance(original, staticmethod) or getattr(original.__func__, "_chatlens", False):
+        return
+
+    def init_sess_opts(cfg):
+        opts = original.__func__(cfg)
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        return opts
+
+    init_sess_opts._chatlens = True
+    OrtInferSession._init_sess_opts = staticmethod(init_sess_opts)
+
+
+def _crop_key(crop: np.ndarray) -> bytes:
+    """Identify a text box by its pixels, trimmed to the ink so a box detected a pixel or two
+    larger or smaller still matches. Uses the unscaled image: a line that scrolls by whole
+    pixels looks identical there, but not after resampling."""
+    gray = crop[:, :, :3].mean(axis=2)
+    ink = np.abs(gray - np.median(gray)) > 40
+    rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
+    if rows.size and cols.size:
+        crop = crop[rows[0]: rows[-1] + 1, cols[0]: cols[-1] + 1]
+    crop = np.ascontiguousarray(crop[:, :, :3] >> 3)  # drop the low bits: compression noise
+    return hashlib.blake2b(crop.tobytes(), digest_size=16, person=str(crop.shape).encode()[:16]).digest()
 
 
 @dataclass
@@ -97,12 +146,14 @@ class OcrEngine:
     ) -> None:
         from rapidocr import RapidOCR  # heavy import; keep it lazy
 
+        _no_spinning()
         self._RapidOCR = RapidOCR
         self.min_confidence = min_confidence
         self.upscale_small_text = upscale_small_text
         self._lock = threading.Lock()
-        self._base = RapidOCR(params={"Global.log_level": "error"})
+        self._base = RapidOCR(params={**_ENGINE_PARAMS, "Global.use_cls": False})
         self._extra: dict[str, object] = {}
+        self._cache: OrderedDict[bytes, tuple[str, float]] = OrderedDict()
         self.set_extra_scripts(extra_scripts)
         self._scale: Optional[float] = None  # decided on the first frame with text
 
@@ -111,6 +162,7 @@ class OcrEngine:
 
         wanted = [s for s in scripts if s in EXTRA_SCRIPTS]
         with self._lock:
+            self._cache.clear()
             for name in list(self._extra):
                 if name not in wanted:
                     del self._extra[name]
@@ -120,7 +172,7 @@ class OcrEngine:
                 try:
                     self._extra[name] = self._RapidOCR(
                         params={
-                            "Global.log_level": "error",
+                            **_ENGINE_PARAMS,
                             "Rec.ocr_version": OCRVersion.PPOCRV5,
                             "Rec.model_type": ModelType.MOBILE,
                             "Rec.lang_type": LangRec(name),
@@ -132,46 +184,68 @@ class OcrEngine:
     def reset(self) -> None:
         """Forget the per-region scale decision (call when the region changes)."""
         self._scale = None
+        self._cache.clear()
 
     # ------------------------------------------------------------------
     def _detect(self, img: np.ndarray) -> list[_Piece]:
-        res = self._base(img)
-        if res is None or res.boxes is None or res.txts is None:
+        """Find text boxes (no reading yet)."""
+        res = self._base(img, use_det=True, use_cls=False, use_rec=False)
+        if res is None or getattr(res, "boxes", None) is None:
             return []
         pieces = []
-        for box, txt, score in zip(res.boxes, res.txts, res.scores):
+        for box in res.boxes:
             b = np.asarray(box)
             x0, y0 = b.min(axis=0)
             x1, y1 = b.max(axis=0)
-            pieces.append(_Piece(txt or "", float(score), float(x0), float(y0), float(x1), float(y1)))
+            pieces.append(_Piece("", 0.0, float(x0), float(y0), float(x1), float(y1)))
         return pieces
 
-    def _rerecognise(self, img: np.ndarray, pieces: list[_Piece]) -> None:
-        if not self._extra:
-            return
+    @staticmethod
+    def _rec_once(engine, crop: np.ndarray) -> tuple[str, float]:
+        r = engine(crop, use_det=False, use_cls=False, use_rec=True)
+        if not r or not r.txts:
+            return "", 0.0
+        return r.txts[0] or "", float(r.scores[0])
+
+    def _read_crop(self, crop: np.ndarray, key: bytes) -> tuple[str, float]:
+        """Read one text box with the base model and each extra script; keep the best reading."""
+        hit = self._cache.get(key)
+        if hit is not None:
+            self._cache.move_to_end(key)
+            return hit
+        text, score = self._rec_once(self._base, crop)
+        best = reading_quality(text, score)
+        for name, engine in self._extra.items():
+            try:
+                txt, sc = self._rec_once(engine, crop)
+            except Exception as exc:
+                log.debug("extra OCR %s failed: %s", name, exc)
+                continue
+            q = reading_quality(txt, sc)
+            if q > best * 1.05:  # require a clear win over the base reading
+                best, text, score = q, txt, sc
+        self._cache[key] = (text, score)
+        if len(self._cache) > CACHE_SIZE:
+            self._cache.popitem(last=False)
+        return text, score
+
+    @staticmethod
+    def _box(img: np.ndarray, x0: float, y0: float, x1: float, y1: float, pad: int) -> np.ndarray:
         h, w = img.shape[:2]
+        return img[max(0, int(y0) - pad): min(h, int(y1) + pad), max(0, int(x0) - pad): min(w, int(x1) + pad)]
+
+    def _read(self, img: np.ndarray, orig: np.ndarray, scale: float, pieces: list[_Piece]) -> list[_Piece]:
+        out = []
         for p in pieces:
-            pad = max(2, int(p.height * 0.1))
-            crop = img[
-                max(0, int(p.y0) - pad): min(h, int(p.y1) + pad),
-                max(0, int(p.x0) - pad): min(w, int(p.x1) + pad),
-            ]
+            crop = self._box(img, p.x0, p.y0, p.x1, p.y1, max(2, int(p.height * 0.1)))
             if crop.size == 0:
                 continue
-            best = reading_quality(p.text, p.score)
-            for name, engine in self._extra.items():
-                try:
-                    r = engine(crop, use_det=False, use_cls=False)
-                except Exception as exc:
-                    log.debug("extra OCR %s failed: %s", name, exc)
-                    continue
-                if not r or not r.txts:
-                    continue
-                txt, sc = r.txts[0], float(r.scores[0])
-                q = reading_quality(txt, sc)
-                if q > best * 1.05:  # require a clear win over the base reading
-                    best = q
-                    p.text, p.score = txt, sc
+            small = self._box(orig, p.x0 / scale, p.y0 / scale, p.x1 / scale + 1, p.y1 / scale + 1, 2)
+            key = _crop_key(small) if small.size else _crop_key(crop)
+            p.text, p.score = self._read_crop(np.ascontiguousarray(crop), key)
+            if p.text.strip() and p.score >= TEXT_SCORE:
+                out.append(p)
+        return out
 
     @staticmethod
     def _resize(img: np.ndarray, scale: float) -> np.ndarray:
@@ -201,7 +275,7 @@ class OcrEngine:
                     scale = chosen
                     work = self._resize(img, scale)
                     pieces = self._detect(work)
-            self._rerecognise(work, pieces)
+            pieces = self._read(work, img, scale, pieces)
         lines = group_lines(pieces)
         out = []
         for ln in lines:

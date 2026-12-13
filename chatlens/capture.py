@@ -56,6 +56,48 @@ def rgb_to_qimage(arr: np.ndarray) -> QImage:
     return QImage(arr.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
 
 
+def _byte_order_slices() -> dict:
+    """QVideoFrame pixel formats we can crop straight from mapped memory -> how to pick R, G, B.
+    Video formats name their bytes in memory order (BGRX = B, G, R, X)."""
+    try:
+        from PySide6.QtMultimedia import QVideoFrameFormat
+    except Exception:  # pragma: no cover - QtMultimedia missing
+        return {}
+    F = QVideoFrameFormat.PixelFormat
+    bgr = slice(2, None, -1)  # bytes 2, 1, 0
+    return {
+        F.Format_BGRX8888: bgr, F.Format_BGRA8888: bgr, F.Format_BGRA8888_Premultiplied: bgr,
+        F.Format_RGBX8888: slice(0, 3), F.Format_RGBA8888: slice(0, 3),
+        F.Format_XRGB8888: slice(1, 4), F.Format_ARGB8888: slice(1, 4), F.Format_ARGB8888_Premultiplied: slice(1, 4),
+        F.Format_XBGR8888: slice(3, 0, -1), F.Format_ABGR8888: slice(3, 0, -1),
+    }
+
+
+def crop_video_frame(frame, region: Region) -> Optional[np.ndarray]:
+    """Copy only the region out of a packed 32-bit QVideoFrame, without converting the whole
+    (possibly 5K) frame. None when the frame's format or layout needs Qt's full conversion."""
+    channels = _byte_order_slices().get(frame.surfaceFormat().pixelFormat())
+    if channels is None or frame.planeCount() != 1:
+        return None
+    fmt = frame.surfaceFormat()
+    if getattr(fmt.rotation(), "value", 0) != 0 or fmt.isMirrored():
+        return None
+    w, h = frame.width(), frame.height()
+    x0, y0 = max(0, region.x), max(0, region.y)
+    x1, y1 = min(w, region.x + region.w), min(h, region.y + region.h)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return np.zeros((0, 0, 3), np.uint8)
+    if not frame.map(frame.MapMode.ReadOnly):
+        return None
+    try:
+        bpl = frame.bytesPerLine(0)
+        buf = np.frombuffer(frame.bits(0), dtype=np.uint8, count=bpl * h).reshape(h, bpl)
+        part = buf[y0:y1, x0 * 4: x1 * 4].reshape(y1 - y0, x1 - x0, 4)
+        return np.ascontiguousarray(part[:, :, channels])
+    finally:
+        frame.unmap()
+
+
 def crop(frame: np.ndarray, region: Region) -> Optional[np.ndarray]:
     h, w = frame.shape[:2]
     x0, y0 = max(0, region.x), max(0, region.y)
@@ -238,10 +280,13 @@ class QtScreenBackend(CaptureBackend):
         self._sink = QVideoSink(self)
         self._session.setScreenCapture(self._capture)
         self._session.setVideoSink(self._sink)
-        self._sink.videoFrameChanged.connect(self._on_frame)
+        # The stream runs at the monitor's refresh rate. Python only looks at a frame when it
+        # needs one (grab() pulls the sink's latest), except while a snapshot is pending.
+        self._listening = False
         self._capture.errorOccurred.connect(self._on_error)
         self._frame = None
         self._image: Optional[QImage] = None  # self._frame converted once, reused until a new frame
+        self._stale = None
         self._source: Optional[str] = None
         self._pending_snapshot: Optional[str] = None
         self.portal_mode = is_wayland()
@@ -264,6 +309,7 @@ class QtScreenBackend(CaptureBackend):
         self._capture.stop()
         self._frame = None
         self._image = None
+        self._stale = self._sink.videoFrame()  # the sink keeps the old stream's last frame; ignore it
         if not self.portal_mode:
             from PySide6.QtGui import QGuiApplication
 
@@ -275,19 +321,35 @@ class QtScreenBackend(CaptureBackend):
         self._source = source_id
         self._capture.start()
 
+    def _listen(self, on: bool) -> None:
+        if on != self._listening:
+            self._listening = on
+            if on:
+                self._sink.videoFrameChanged.connect(self._on_frame)
+            else:
+                self._sink.videoFrameChanged.disconnect(self._on_frame)
+
+    def _set_frame(self, frame) -> None:
+        if frame.isValid() and frame != self._frame and frame != self._stale:
+            self._frame = frame
+            self._image = None
+
+    def _poll(self) -> None:
+        """Take the sink's latest frame, if one arrived since we last looked."""
+        self._set_frame(self._sink.videoFrame())
+
     def _on_frame(self, frame) -> None:
-        if not frame.isValid():
-            return
-        self._frame = frame
-        self._image = None
-        if self._pending_snapshot is not None:
+        self._set_frame(frame)
+        if self._pending_snapshot is not None and self._frame is not None:
             sid, self._pending_snapshot = self._pending_snapshot, None
+            self._listen(False)
             img = self._latest_rgb()
             if img is not None:
                 self.snapshotReady.emit(sid, img)
 
     def _on_error(self, _err, message: str) -> None:
         self._pending_snapshot = None
+        self._listen(False)
         self.errorOccurred.emit(f"Screen capture error: {message or 'unknown'}")
 
     def _latest_image(self) -> Optional[QImage]:
@@ -309,17 +371,30 @@ class QtScreenBackend(CaptureBackend):
     def request_snapshot(self, source_id: str) -> None:
         if source_id != self._source or not self._capture.isActive():
             self._start(source_id)
+        self._poll()
         if self._frame is not None:
             img = self._latest_rgb()
             if img is not None:
                 self.snapshotReady.emit(source_id, img)
                 return
         self._pending_snapshot = source_id  # delivered on the first frame
+        self._listen(True)
 
     def grab(self, region: Region) -> Optional[np.ndarray]:
         if region.source != self._source or not self._capture.isActive():
             self._start(region.source)
             return None
+        self._poll()
+        if self._frame is None:
+            return None
+        if self._image is None:  # not converted already (e.g. for a snapshot): copy only the region
+            try:
+                part = crop_video_frame(self._frame, region)
+            except Exception:
+                log.debug("direct frame crop failed; converting the whole frame", exc_info=True)
+                part = None
+            if part is not None:
+                return part if part.size else None
         img = self._latest_image()
         if img is None:
             return None
@@ -329,6 +404,7 @@ class QtScreenBackend(CaptureBackend):
         return qimage_to_rgb(part)
 
     def close(self) -> None:
+        self._listen(False)
         self._capture.stop()
 
 

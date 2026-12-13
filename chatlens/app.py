@@ -421,7 +421,8 @@ class ChatLensApp(QObject):
             self._flash(f"Watching — {len(entries)} new line{'s' if len(entries) != 1 else ''}")
 
     def _on_frame(self, frame: np.ndarray) -> None:
-        if self.main.isVisible():
+        # Only while someone is looking at it: during play the game has focus.
+        if self.main.isVisible() and self.main.isActiveWindow() and not self.main.isMinimized():
             self.main.show_preview(frame)
 
     def _on_processor_status(self, message: str) -> None:
